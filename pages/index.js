@@ -17,6 +17,14 @@ import { hasStudioAccess } from '../lib/entitlements.js';
 import AuthGuard from '../components/AuthGuard';
 import MarketScanner from '../components/MarketScanner';
 import QuickStartGuide from '../components/QuickStartGuide';
+// 🟢 AM74 — shared legal-terms modal (auth.js + index.js render the same text).
+import LegalTermsModal from '../components/LegalTermsModal';
+// 🟢 AM74 — activation CTA: deploy the first PAPER strategy via the canonical path.
+import DeployFirstStrategyCard from '../components/DeployFirstStrategyCard';
+// 🟢 AM74 — the tour order lives ONLY in quick-start-config; callbacks resolve ids.
+import { QUICK_START_STEPS } from '../lib/quick-start-config';
+// 🟢 AM74 — onboarding-progress engine (pure) + nudge rules.
+import { computeOnboardingState, nextOnboardingStep, evaluateNudge } from '../lib/onboarding-state';
 import ChartToolbar from '../components/ChartToolbar';
 import CoinglassPanes from '../components/CoinglassPanes';
 import CoinglassOverlayLines from '../components/CoinglassOverlayLines';
@@ -73,6 +81,44 @@ function DashboardContent() {
     localStorage.setItem('theme', theme);
     document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [theme]);
+
+  // 🟢 AM74 — DESKTOP LAYOUT LOCKS. On desktop the matrix defaults OPEN and the
+  // chat panel defaults EXPANDED; both persist per-user in localStorage. Mobile
+  // keeps its existing collapsed/drawer behavior. Runs once on mount and is
+  // SSR-safe: the state starts false, so the server and the first client render
+  // agree, then this effect applies the persisted/desktop default.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const isDesktop = window.innerWidth >= 1024;
+    const savedScanner = localStorage.getItem('nexus_scanner_open');
+    setShowScanner(savedScanner !== null ? savedScanner === 'true' : isDesktop);
+    const savedChat = localStorage.getItem('nexus_chat_minimized');
+    setChatMinimized(savedChat !== null ? savedChat === 'true' : !isDesktop);
+    // 🟢 AM74 — the ask-once tour prompt is remembered per user.
+    setTourPromptAnswered(localStorage.getItem('nexus_tour_prompt_answered') === 'true');
+  }, []);
+
+  // 🟢 AM74 — answer the ask-once tour prompt. Yes mounts the Quick Start guide;
+  // No (or Yes) is remembered so the prompt never nags again.
+  const answerTourPrompt = useCallback((yes) => {
+    setTourPromptAnswered(true);
+    try { localStorage.setItem('nexus_tour_prompt_answered', 'true'); } catch { /* non-fatal */ }
+    if (yes) {
+      setQuickStartDismissed(false);
+      quickStartRef.current?.show?.();
+    }
+  }, []);
+
+  // 🟢 AM74 — persist the layout prefs on EXPLICIT user toggles only. The
+  // QuickStart tour's transient opens must not clobber the user's preference.
+  const persistScannerOpen = useCallback((open) => {
+    setShowScanner(open);
+    try { localStorage.setItem('nexus_scanner_open', String(open)); } catch { /* non-fatal */ }
+  }, []);
+  const persistChatMinimized = useCallback((min) => {
+    setChatMinimized(min);
+    try { localStorage.setItem('nexus_chat_minimized', String(min)); } catch { /* non-fatal */ }
+  }, []);
 
   const toggleTheme = () => {
     setTheme(prevTheme => (prevTheme === 'dark' ? 'light' : 'dark'));
@@ -149,7 +195,12 @@ function DashboardContent() {
   const [selectedCoinglassIndicators, setSelectedCoinglassIndicators] = useState([]);
   const [showIndicatorMenu, setShowIndicatorMenu] = useState(false);
   const [isDefconActive, setIsDefconActive] = useState(false);
+  // 🟢 AM74 — desktop layout lock: the matrix defaults OPEN on desktop (persisted
+  // per-user in localStorage). Initialized false to avoid an SSR hydration
+  // mismatch; the mount effect above applies the persisted/desktop default.
   const [showScanner, setShowScanner] = useState(false);
+  // 🟢 AM74 — chat panel minimize/expand (desktop layout lock). Persisted per-user.
+  const [chatMinimized, setChatMinimized] = useState(false);
   // 🟢 AM70 — LIFTED scanner context (venue + selection) so closing/reopening the
   // matrix restores the exact venue + asset ("go back all over again" dies here).
   const [scannerVenue, setScannerVenue] = useState('coinbase');
@@ -184,6 +235,15 @@ function DashboardContent() {
   const [termsAccepted, setTermsAccepted] = useState(true);
   const [showLegalModal, setShowLegalModal] = useState(false);
   const [selectedJurisdiction, setSelectedJurisdiction] = useState('');
+  // 🟢 AM74 — in-flight flag for the shared legal modal's accept button.
+  const [legalSaving, setLegalSaving] = useState(false);
+  // 🟢 AM74 — risk answers for the activation CTA's PAPER sizing rule.
+  const [onboardingRisk, setOnboardingRisk] = useState(null);
+  // 🟢 AM74 — ask-once agent-guided-tour prompt. Default true (SSR-safe); the
+  // mount effect reads the persisted answer.
+  const [tourPromptAnswered, setTourPromptAnswered] = useState(true);
+  // 🟢 AM74 — dismissible in-app nudge toast (rule-based, no LLM).
+  const [nudgeDismissed, setNudgeDismissed] = useState(false);
 
   // Risk assessment & quick start state
   // NOTE: The legacy 4-step onboarding modal was removed. The 12-step Quick Start
@@ -422,6 +482,26 @@ function DashboardContent() {
   const [sdkError, setSdkError] = useState(null);
   const [onboardingWebhookResult, setOnboardingWebhookResult] = useState(null);
 
+  // 🟢 AM74 — execute an agent-proposed UI action (onboarding tour). The agent
+  // asks before each action (universal-confirmation rule untouched); this only
+  // performs the mechanics through the existing QuickStartGuide machinery.
+  const executeUiAction = useCallback((action) => {
+    if (!action || typeof action !== 'object') return;
+    try {
+      if (action.action === 'open_matrix') {
+        setShowScanner(true);
+      } else if (action.action === 'jump_step' && action.stepId) {
+        quickStartRef.current?.jumpToStep(action.stepId);
+        quickStartRef.current?.show?.();
+      } else if (action.action === 'highlight' && action.selector) {
+        const el = document.querySelector(action.selector);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    } catch (e) {
+      console.warn('[AM74] ui_action failed:', e.message);
+    }
+  }, []);
+
   const append = useCallback(async (message) => {
     if (isLoading) return;
     setIsLoading(true);
@@ -435,6 +515,9 @@ function DashboardContent() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          // 🟢 AM74 — opt into the NDJSON stream so the agent can emit ui_action
+          // events (agent-guided tour). Legacy text clients are unaffected.
+          'Accept': 'application/x-ndjson',
           'Authorization': session?.access_token ? `Bearer ${session.access_token}` : '',
         },
         body: JSON.stringify({ messages: updatedMessages }),
@@ -444,16 +527,51 @@ function DashboardContent() {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || `Chat API returned ${res.status}`);
       }
-      
-      // Handle streaming response (raw text chunks from textStream)
+
+      const isNdjson = String(res.headers.get('content-type') || '').includes('application/x-ndjson');
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let parsedContent = '';
-      
+      let buffer = '';
+
+      const handleEvent = (evt) => {
+        if (!evt || typeof evt !== 'object') return;
+        if (evt.type === 'final') {
+          parsedContent = evt.text || parsedContent;
+        } else if (evt.type === 'ticker' || evt.type === 'note') {
+          const line = evt.line || evt.text || '';
+          if (line) parsedContent += (parsedContent ? '\n' : '') + line;
+        } else if (evt.type === 'run' && evt.url) {
+          parsedContent += (parsedContent ? '\n' : '') + evt.url;
+        } else if (evt.type === 'ui_action') {
+          executeUiAction(evt);
+        } else if (evt.type === 'error') {
+          setSdkError(evt.message || 'Chat error');
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        parsedContent += decoder.decode(value, { stream: true });
+        const chunk = decoder.decode(value, { stream: true });
+        if (!isNdjson) {
+          // Legacy plain-text stream — accumulate verbatim.
+          parsedContent += chunk;
+          continue;
+        }
+        buffer += chunk;
+        const lines = buffer.split('\n');
+        buffer = lines.pop(); // keep the trailing partial line
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try { handleEvent(JSON.parse(trimmed)); }
+          catch { parsedContent += trimmed; } // non-JSON line → treat as text
+        }
+      }
+      if (isNdjson && buffer.trim()) {
+        try { handleEvent(JSON.parse(buffer.trim())); }
+        catch { parsedContent += buffer.trim(); }
       }
       
       const assistantMessage = { 
@@ -474,7 +592,7 @@ function DashboardContent() {
     } finally {
       setIsLoading(false);
     }
-  }, [messages, isLoading, session?.access_token]);
+  }, [messages, isLoading, session?.access_token, executeUiAction]);
 
   // Persist messages to session storage to avoid losing them on reload.
   // 🔒 SECURITY: Strip sensitive patterns (API keys, secrets) before persisting.
@@ -607,18 +725,40 @@ function DashboardContent() {
           try {
             const { data: settings } = await supabase
               .from('tenant_settings')
-              .select('risk_assessment_complete, quick_start_dismissed, terms_accepted, jurisdiction')
+              .select('risk_assessment_complete, quick_start_dismissed, terms_accepted, jurisdiction, account_balance_usd, risk_per_trade_percent, max_position_size_usd, max_leverage')
               .eq('tenant_id', users.tenant_id)
               .single();
 
             if (settings) {
+              setOnboardingRisk(settings);
               setRiskAssessmentComplete(settings.risk_assessment_complete !== false);
               setQuickStartDismissed(settings.quick_start_dismissed === true);
               setTermsAccepted(settings.terms_accepted === true);
               if (settings.jurisdiction) {
                 setSelectedJurisdiction(settings.jurisdiction);
               }
-              if (settings.terms_accepted !== true) {
+              // 🟢 AM74 — SIGNUP-TERMS STAMP-ONCE. A user who ticked the signup
+              // checkbox arrives with sessionStorage.nexus_terms_pending='true'
+              // (set by auth.js). Stamp terms_accepted ONCE here and clear the
+              // flag — no modal, no double-prompt. Accounts WITHOUT the flag
+              // (older cohorts) keep the blocking modal fallback.
+              const termsPending = sessionStorage.getItem('nexus_terms_pending') === 'true';
+              if (termsPending && settings.terms_accepted !== true) {
+                sessionStorage.removeItem('nexus_terms_pending');
+                try {
+                  await fetch('/api/configure-tenant-settings', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'Authorization': session?.access_token ? `Bearer ${session.access_token}` : ''
+                    },
+                    body: JSON.stringify({ terms_accepted: true })
+                  });
+                  setTermsAccepted(true);
+                } catch (e) {
+                  console.error('[AM74] Failed to stamp signup terms:', e);
+                }
+              } else if (settings.terms_accepted !== true) {
                 setShowLegalModal(true);
               }
             }
@@ -830,6 +970,35 @@ function DashboardContent() {
     }, 8000);
     return () => clearInterval(int);
   }, [fetchData]);
+
+  // 🟢 AM74 — ONBOARDING STATE + NUDGE (rule-based, no LLM). Derived from existing
+  // rows: tenant_settings + strategy_config. The widget shows the first incomplete
+  // step; the nudge toast fires once per session when a rule matches.
+  const onboardingState = useMemo(
+    () => computeOnboardingState({ settings: onboardingRisk, strategies: activeStrategies }),
+    [onboardingRisk, activeStrategies]
+  );
+  const onboardingNextStep = useMemo(() => nextOnboardingStep(onboardingState), [onboardingState]);
+  const onboardingNudge = useMemo(() => {
+    if (!onboardingRisk) return null;
+    const createdMs = onboardingRisk.created_at ? new Date(onboardingRisk.created_at).getTime() : Date.now();
+    const tenantAgeDays = Math.max(0, Math.floor((Date.now() - createdMs) / 86400000));
+    const lastScanMs = latestScan?.created_at ? new Date(latestScan.created_at).getTime() : null;
+    const lastActivityDays = lastScanMs ? Math.floor((Date.now() - lastScanMs) / 86400000) : null;
+    return evaluateNudge({ state: onboardingState, tenantAgeDays, lastActivityDays });
+  }, [onboardingRisk, onboardingState, latestScan]);
+
+  // 🟢 AM74 — silent-strategy liveness: "Waiting for signal — last scanned Xm ago".
+  const lastScanAgeLabel = useMemo(() => {
+    const ts = latestScan?.created_at;
+    if (!ts) return null;
+    const mins = Math.max(0, Math.floor((Date.now() - new Date(ts).getTime()) / 60000));
+    if (mins < 1) return 'just now';
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs}h ago`;
+    return `${Math.floor(hrs / 24)}d ago`;
+  }, [latestScan]);
 
   useEffect(() => {
      const dbAssets = new Set([...assetsList, ...tradeLogs.map(l => l.symbol), ...activeStrategies.map(s => s.asset)]);
@@ -2022,7 +2191,7 @@ function DashboardContent() {
         <div className="w-full sm:w-auto flex flex-col sm:flex-row items-start sm:items-center gap-4 sm:gap-8">
           <div className="relative w-full sm:w-auto">
             <button 
-              onClick={() => setShowScanner(!showScanner)}
+              onClick={() => persistScannerOpen(!showScanner)}
               className="w-full sm:w-auto flex items-center gap-2 sm:gap-3 group px-3 sm:px-4 py-2 rounded-xl hover:bg-white/5 transition-all"
             >
               <div className="flex flex-col items-start w-full">
@@ -2035,10 +2204,10 @@ function DashboardContent() {
             </button>
 
             {showScanner && (
-              <div id="market-scanner" className="absolute top-full left-0 mt-2 w-full sm:w-[calc(100vw-32px)] md:w-[520px] md:max-w-[520px] bg-[#020617] border border-white/10 rounded-3xl shadow-2xl z-50 p-2 overflow-hidden animate-in fade-in slide-in-from-top-2 max-h-[calc(100vh-150px)]">
+              <div id="market-scanner" className="absolute top-full left-0 mt-2 w-full sm:w-[calc(100vw-32px)] md:w-[520px] md:max-w-[520px] bg-[#020617] border border-white/10 rounded-3xl shadow-2xl z-[70] p-2 overflow-hidden animate-in fade-in slide-in-from-top-2 max-h-[calc(100vh-150px)] scroll-mt-24">
                 <div className="flex items-center justify-between p-3 border-b border-white/5">
                    <span className="text-[9px] sm:text-[10px] font-black uppercase text-indigo-400 tracking-widest">Select Asset</span>
-                   <button onClick={() => setShowScanner(false)} className="text-slate-500 hover:text-white"><X size={14}/></button>
+                   <button onClick={() => persistScannerOpen(false)} className="text-slate-500 hover:text-white"><X size={14}/></button>
                 </div>
                 <div className="p-2">
                   <MarketScanner 
@@ -2121,6 +2290,114 @@ function DashboardContent() {
              </div>
         </div>
       </div>
+
+      {/* 🟢 AM74 — ACTIVATION CTA. Shown once the risk profile is complete and the
+          tenant has no active strategy yet. Deploys a curated built-in in PAPER
+          mode via the canonical /api/deploy-strategy path. */}
+      {riskAssessmentComplete && !activeStrategies.some(s => s.is_active) && (
+        <div id="deploy-first-strategy" className="max-w-[1800px] w-full mx-auto px-4 sm:px-0 mb-3 scroll-mt-24">
+          <DeployFirstStrategyCard
+            session={session}
+            riskSettings={onboardingRisk}
+            onDeployed={() => fetchData()}
+          />
+        </div>
+      )}
+
+      {/* 🟢 AM74 — ask-once agent-guided-tour prompt (Phase 4). Yes mounts the
+          Quick Start guide; the answer is remembered so it never nags again. */}
+      {riskAssessmentComplete && !tourPromptAnswered && (
+        <div className="max-w-[1800px] w-full mx-auto px-4 sm:px-0 mb-3">
+          <div className="rounded-2xl border border-white/10 bg-white/[0.02] p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <p className="text-xs text-slate-300">Want the agent to walk you through everything step by step?</p>
+            <div className="flex gap-2 shrink-0">
+              <button
+                onClick={() => answerTourPrompt(true)}
+                className="text-[10px] font-black uppercase tracking-widest bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg transition-colors"
+              >
+                Yes, show me
+              </button>
+              <button
+                onClick={() => answerTourPrompt(false)}
+                className="text-[10px] font-black uppercase tracking-widest bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-2 rounded-lg transition-colors"
+              >
+                No thanks
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 🟢 AM74 — ONBOARDING NEXT-STEP WIDGET. Shows the first incomplete step
+          with a one-click action; disappears when every step is complete. */}
+      {onboardingNextStep && (
+        <div className="max-w-[1800px] w-full mx-auto px-4 sm:px-0 mb-3">
+          <div className="rounded-2xl border border-indigo-500/20 bg-indigo-500/5 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-[10px] font-black uppercase tracking-widest text-indigo-400">Next step</p>
+              <p className="text-xs text-slate-300">{onboardingNextStep.label}</p>
+            </div>
+            <div className="flex gap-2 shrink-0">
+              {onboardingNextStep.action === 'deploy' && (
+                <button
+                  onClick={() => document.getElementById('deploy-first-strategy')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                  className="text-[10px] font-black uppercase tracking-widest bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg transition-colors"
+                >
+                  Deploy a strategy
+                </button>
+              )}
+              {onboardingNextStep.action === 'discord' && process.env.NEXT_PUBLIC_DISCORD_INVITE_URL && (
+                <button
+                  onClick={() => window.open(process.env.NEXT_PUBLIC_DISCORD_INVITE_URL, '_blank')}
+                  className="text-[10px] font-black uppercase tracking-widest bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg transition-colors"
+                >
+                  Join our Discord
+                </button>
+              )}
+              {(onboardingNextStep.action === 'notifications' || onboardingNextStep.action === 'risk' || onboardingNextStep.action === 'terms') && (
+                <button
+                  onClick={() => {
+                    if (onboardingNextStep.action === 'risk') {
+                      setMessages(prev => [...prev, { role: 'user', content: 'Help me finish my risk profile.', id: Date.now().toString() }]);
+                    }
+                    document.getElementById('nexus-chat')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }}
+                  className="text-[10px] font-black uppercase tracking-widest bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg transition-colors"
+                >
+                  {onboardingNextStep.action === 'risk' ? 'Ask the agent' : 'Open settings'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 🟢 AM74 — RULE-BASED NUDGE TOAST (no LLM). Dismissible; seeds the chat
+          walkthrough when clicked. */}
+      {onboardingNudge && !nudgeDismissed && (
+        <div className="max-w-[1800px] w-full mx-auto px-4 sm:px-0 mb-3">
+          <div className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <p className="text-xs text-amber-200">{onboardingNudge.message}</p>
+            <div className="flex gap-2 shrink-0">
+              <button
+                onClick={() => {
+                  setMessages(prev => [...prev, { role: 'user', content: 'Walk me through it step by step.', id: Date.now().toString() }]);
+                  document.getElementById('nexus-chat')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }}
+                className="text-[10px] font-black uppercase tracking-widest bg-amber-600 hover:bg-amber-500 text-white px-3 py-2 rounded-lg transition-colors"
+              >
+                Walk me through it
+              </button>
+              <button
+                onClick={() => setNudgeDismissed(true)}
+                className="text-[10px] font-black uppercase tracking-widest bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-2 rounded-lg transition-colors"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <main className="max-w-[1800px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-3 sm:gap-4 md:gap-6 grow lg:overflow-hidden px-4 sm:px-0">
         
@@ -2581,6 +2858,14 @@ function DashboardContent() {
                         &quot;{description}&quot;
                       </p>
 
+                      {/* 🟢 AM74 — silent-strategy liveness. When the strategy is
+                          active but the newest scan is stale, say so plainly. */}
+                      {strat.is_active && lastScanAgeLabel && (
+                        <p className="text-[9px] font-mono text-slate-500">
+                          Waiting for signal — last scanned {lastScanAgeLabel}
+                        </p>
+                      )}
+
                       {/* 🟢 AM70 — GRANULAR STRIP: venue + full asset id + deployed
                           config, in the AM64 Instrument Card facts-grid language so the
                           card and the matrix read as one system. Venue-native facts are
@@ -2821,7 +3106,7 @@ function DashboardContent() {
                 })()}
             </div>
           </div>
-          <div id="nexus-chat" className="dark:bg-slate-950 bg-white border dark:border-white/10 border-slate-300/50 rounded-2xl sm:rounded-[2.5rem] flex flex-col flex-grow overflow-hidden shadow-2xl min-h-[500px]">
+          <div id="nexus-chat" className={`dark:bg-slate-950 bg-white border dark:border-white/10 border-slate-300/50 rounded-2xl sm:rounded-[2.5rem] flex flex-col flex-grow overflow-hidden shadow-2xl ${chatMinimized ? 'min-h-0' : 'min-h-[500px]'}`}>
           <div className="px-6 py-4 border-b dark:border-white/5 border-slate-300/50 text-[10px] font-black uppercase dark:text-slate-500 text-slate-600 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <TerminalIcon size={14} className="text-indigo-400" />
@@ -2831,17 +3116,27 @@ function DashboardContent() {
                   <span>Nexus Agent</span>
                 )}
               </div>
-              <button
-                onClick={() => {
-                  setMessages([]);
-                  sessionStorage.removeItem('nexus_chat_history');
-                }}
-                className="text-[9px] font-bold text-slate-500 hover:text-red-400 transition-colors px-2 py-1 rounded-lg hover:bg-red-500/10"
-                title="Clear conversation history"
-              >
-                Clear
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => persistChatMinimized(!chatMinimized)}
+                  className="text-[9px] font-bold text-slate-500 hover:text-indigo-400 transition-colors px-2 py-1 rounded-lg hover:bg-indigo-500/10"
+                  title={chatMinimized ? 'Expand chat' : 'Minimize chat'}
+                >
+                  {chatMinimized ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                </button>
+                <button
+                  onClick={() => {
+                    setMessages([]);
+                    sessionStorage.removeItem('nexus_chat_history');
+                  }}
+                  className="text-[9px] font-bold text-slate-500 hover:text-red-400 transition-colors px-2 py-1 rounded-lg hover:bg-red-500/10"
+                  title="Clear conversation history"
+                >
+                  Clear
+                </button>
+              </div>
             </div>
+            {!chatMinimized && (<>
             <div className="p-4 overflow-y-auto custom-scrollbar font-mono text-xs space-y-4 flex-grow">
               {messages.map(m => (
                 <div key={m.id} className={`flex flex-col gap-2 ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
@@ -2871,6 +3166,7 @@ function DashboardContent() {
                   {isLoading ? <span className="text-[10px] font-black tracking-widest">...</span> : <Send size={16} />}
               </button>
             </form>
+            </>)}
           </div>
         </div>
       </main>
@@ -2881,37 +3177,32 @@ function DashboardContent() {
           ref={quickStartRef}
           tenantId={tenantId}
           onBeforeStep={(prevStep, nextStep) => {
-            // On mobile, the "Profile / Settings / API key" controls live INSIDE
-            // the slide-out menu, so steps that target them (#settings-btn,
-            // #api-key-name-input, #api-secret-input, #api-key-save-btn,
-            // and the final discord-setup step) need that menu open BEFORE the
-            // coach-mark tries to position. Otherwise the tooltip points at a
-            // collapsed/off-screen target and visually drifts above the viewport.
-            // Step indices (see lib/quick-start-config.js):
-            //   0=dashboard, 1=chart, 2=scanner, 3=strategies, 4=logs, 5=chat,
-            //   6=ledger, 7=settings, 8=settings-key-name, 9=settings-key-secret,
-            //   10=settings-save, 11=discord-setup
-            const MOBILE_NEEDS_MENU = new Set([0, 7, 8, 9, 10, 11]);
-            const NEEDS_SCANNER = new Set([2]);
+            // 🟢 AM74 — ID-BASED step handling. The tour order now lives ONLY in
+            // lib/quick-start-config.js; these callbacks resolve the step id from
+            // the index so a reorder can never desync the mobile-menu / scanner
+            // side effects (the old hardcoded indices were a landmine).
+            const stepId = QUICK_START_STEPS[nextStep]?.id;
+            const MOBILE_NEEDS_MENU = new Set(['dashboard', 'settings', 'settings-key-name', 'settings-key-secret', 'settings-save', 'discord-setup']);
             if (typeof window !== 'undefined' && window.innerWidth < 768) {
-              setShowMobileMenu(MOBILE_NEEDS_MENU.has(nextStep));
+              setShowMobileMenu(MOBILE_NEEDS_MENU.has(stepId));
             }
-            setShowScanner(NEEDS_SCANNER.has(nextStep));
+            setShowScanner(stepId === 'scanner');
           }}
           onAfterStep={(currentStep) => {
-            const MOBILE_NEEDS_MENU = new Set([0, 7, 8, 9, 10, 11]);
-            const NEEDS_SCANNER = new Set([2]);
+            const stepId = QUICK_START_STEPS[currentStep]?.id;
+            const MOBILE_NEEDS_MENU = new Set(['dashboard', 'settings', 'settings-key-name', 'settings-key-secret', 'settings-save', 'discord-setup']);
             if (typeof window !== 'undefined' && window.innerWidth < 768) {
-              setShowMobileMenu(MOBILE_NEEDS_MENU.has(currentStep));
+              setShowMobileMenu(MOBILE_NEEDS_MENU.has(stepId));
             }
-            setShowScanner(NEEDS_SCANNER.has(currentStep));
+            setShowScanner(stepId === 'scanner');
           }}
           onInitialize={(currentStep) => {
-            const MOBILE_NEEDS_MENU = new Set([0, 7, 8, 9, 10, 11]);
-            if (typeof window !== 'undefined' && window.innerWidth < 768 && MOBILE_NEEDS_MENU.has(currentStep)) {
+            const stepId = QUICK_START_STEPS[currentStep]?.id;
+            const MOBILE_NEEDS_MENU = new Set(['dashboard', 'settings', 'settings-key-name', 'settings-key-secret', 'settings-save', 'discord-setup']);
+            if (typeof window !== 'undefined' && window.innerWidth < 768 && MOBILE_NEEDS_MENU.has(stepId)) {
               setShowMobileMenu(true);
             }
-            if (currentStep === 2) {
+            if (stepId === 'scanner') {
               setShowScanner(true);
             }
           }}
@@ -3387,86 +3678,43 @@ function DashboardContent() {
           </div>
         </div>
       )}
-      {/* Legal Modal */}
-      {showLegalModal && (
-        <div className="fixed inset-0 z-[300] flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-          <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-6 md:p-8 w-full max-w-2xl shadow-2xl shadow-amber-500/10 overflow-y-auto max-h-[90vh]">
-            <h2 className="text-xl md:text-2xl font-black uppercase tracking-wider text-white mb-4 flex items-center gap-2">
-              <span className="text-amber-500">⚠️</span> Terms of Service & Risk Disclosure
-            </h2>
-            
-            <div className="space-y-4 text-xs md:text-sm text-slate-300 leading-relaxed mb-6">
-              <p>
-                Welcome to Nexus Trading. By using this platform, you acknowledge and agree to the following:
-              </p>
-              <ul className="list-disc pl-5 space-y-2">
-                <li><strong>No Financial Advice:</strong> This software is provided for informational and educational purposes only. It is not financial advice.</li>
-                <li><strong>High Risk:</strong> Trading cryptocurrencies and derivatives involves significant risk of loss. You should not invest money that you cannot afford to lose.</li>
-                <li><strong>Beta Software:</strong> This is beta software. You may experience bugs, downtime, or unexpected behavior that could result in financial loss.</li>
-                <li><strong>No Guarantees:</strong> We make no guarantees regarding the performance of any trading strategies or algorithms available on this platform.</li>
-                <li><strong>Your Responsibility:</strong> You are solely responsible for your trading decisions and any resulting profits or losses.</li>
-              </ul>
-
-              <div className="mt-6 border-t border-white/10 pt-4">
-                <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">
-                  Select Your Jurisdiction
-                </label>
-                <select
-                  value={selectedJurisdiction}
-                  onChange={(e) => setSelectedJurisdiction(e.target.value)}
-                  className="w-full bg-slate-950 border border-white/10 rounded-xl px-4 py-3 text-white focus:ring-2 focus:ring-amber-500/50 outline-none transition-all"
-                >
-                  <option value="" disabled>Select a jurisdiction...</option>
-                  <option value="US">United States</option>
-                  <option value="UK">United Kingdom</option>
-                  <option value="EU">European Union</option>
-                  <option value="OTHER">Other</option>
-                </select>
-                {selectedJurisdiction === 'US' && (
-                  <p className="text-red-400 mt-2 text-xs italic">
-                    Note: Certain derivative products may not be available to US residents.
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <button
-              onClick={async () => {
-                if (!selectedJurisdiction) {
-                  alert('Please select your jurisdiction to continue.');
-                  return;
-                }
-                
-                try {
-                  const res = await fetch('/api/configure-tenant-settings', {
-                    method: 'POST',
-                    headers: { 
-                      'Content-Type': 'application/json',
-                      'Authorization': session?.access_token ? `Bearer ${session.access_token}` : ''
-                    },
-                    body: JSON.stringify({ 
-                      terms_accepted: true,
-                      jurisdiction: selectedJurisdiction
-                    })
-                  });
-                  
-                  if (!res.ok) throw new Error('Failed to save legal acceptance');
-                  
-                  setTermsAccepted(true);
-                  setShowLegalModal(false);
-                } catch (e) {
-                  console.error('Error saving terms:', e);
-                  alert('Failed to save. Please try again.');
-                }
-              }}
-              disabled={!selectedJurisdiction}
-              className="w-full bg-amber-600 hover:bg-amber-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-black uppercase tracking-widest py-4 rounded-xl transition-all shadow-lg shadow-amber-500/20"
-            >
-              I Understand and Accept
-            </button>
-          </div>
-        </div>
-      )}
+      {/* 🟢 AM74 — shared legal-terms modal (extracted from the inline block so
+          auth.js and index.js render the SAME text). mode="blocking" = the legacy
+          first-load gate for accounts with no signup flag; jurisdiction is
+          collected here ONLY as the fallback. New signups stamp terms_accepted
+          via the redirect flag (see the mount effect). */}
+      <LegalTermsModal
+        open={showLegalModal}
+        mode="blocking"
+        initialJurisdiction={selectedJurisdiction}
+        saving={legalSaving}
+        onAccept={async ({ jurisdiction }) => {
+          if (!jurisdiction) {
+            alert('Please select your jurisdiction to continue.');
+            return;
+          }
+          setLegalSaving(true);
+          try {
+            const res = await fetch('/api/configure-tenant-settings', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': session?.access_token ? `Bearer ${session.access_token}` : ''
+              },
+              body: JSON.stringify({ terms_accepted: true, jurisdiction })
+            });
+            if (!res.ok) throw new Error('Failed to save legal acceptance');
+            setTermsAccepted(true);
+            setSelectedJurisdiction(jurisdiction);
+            setShowLegalModal(false);
+          } catch (e) {
+            console.error('Error saving terms:', e);
+            alert('Failed to save. Please try again.');
+          } finally {
+            setLegalSaving(false);
+          }
+        }}
+      />
     </div>
   );
 }

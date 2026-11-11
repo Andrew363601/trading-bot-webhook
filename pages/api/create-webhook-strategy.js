@@ -7,6 +7,8 @@ import { createClient } from '@supabase/supabase-js';
 import { jwtVerify, createRemoteJWKSet } from 'jose';
 // 🟢 AM72 — canonical parameters schema: strip legacy/duplicate-truth keys.
 import { sanitizeParameters } from '../../lib/strategy-params.js';
+// 🟢 AM74 — forward CDE resolver: store the FULL tradeable id, never the bare code.
+import { resolveFullCdeId } from '../../lib/cde-resolver.js';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const JWKS = createRemoteJWKSet(new URL(`${supabaseUrl}/auth/v1/.well-known/jwks.json`));
@@ -43,7 +45,8 @@ export default async function handler(req, res) {
   }
 
   // Only crypto CDE futures supported (ready for LIVE trading on Coinbase)
-  const CRYPTO_CDE_LABELS = { BIP: 'BTC', ETP: 'ETH', SLP: 'SOL', DOP: 'DOGE', LCP: 'LTC', AVP: 'AVAX', LNP: 'LINK', XPP: 'XRP', WLD: 'WLD' };
+  // 🟢 AM74 — BCP:'BCH' added (this map was the only CDE map in the repo missing it).
+  const CRYPTO_CDE_LABELS = { BIP: 'BTC', ETP: 'ETH', SLP: 'SOL', DOP: 'DOGE', LCP: 'LTC', AVP: 'AVAX', LNP: 'LINK', XPP: 'XRP', WLD: 'WLD', BCP: 'BCH' };
   
   let cdeCode = asset.toUpperCase();
   const readable = Object.entries(CRYPTO_CDE_LABELS).find(([code, label]) => cdeCode === label || cdeCode === code);
@@ -54,6 +57,10 @@ export default async function handler(req, res) {
   
   cdeCode = readable[0];
   const displayName = CRYPTO_CDE_LABELS[cdeCode];
+  // 🟢 AM74 — DORMANCY FIX: store the FULL tradeable id (e.g. ETP-20DEC30-CDE),
+  // not the bare code (ETP). The sniper fetches and the engine executes the full
+  // id; a bare code made the strategy unfetchable/unexecutable (dormant webhook).
+  const fullAssetId = resolveFullCdeId(cdeCode);
   const canonicalStrategy = strategy_name.toUpperCase().replace(/[^A-Z0-9_]/g, '_');
 
   try {
@@ -61,7 +68,7 @@ export default async function handler(req, res) {
       tenant_id: tenantId,
       strategy: canonicalStrategy,
       version: 'v1.0',
-      asset: cdeCode,
+      asset: fullAssetId,
       execution_mode: execution_mode || 'PAPER',
       is_active: true,
       parameters: {

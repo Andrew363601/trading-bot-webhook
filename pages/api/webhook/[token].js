@@ -125,11 +125,17 @@ export default async function handler(req, res) {
     // Forward to Hermes agent on Render
     const signalPayload = {
       tenant_id: tenantId,
-      asset: req.body.symbol || asset,
+      // 🟢 AM74 — IDENTITY COMES FROM THE ROW. The token already proves the
+      // strategy, so the engine symbol is the strategy row's asset (the full
+      // tradeable id). req.body.symbol (the raw TradingView ticker) is
+      // INFORMATIONAL ONLY — echoed in the message for price sanity, never used
+      // for identity or config lookup. The old `req.body.symbol || asset`
+      // fallback let a TV ticker override the row and broke execution.
+      asset,
       mode: 'ENTRY',
       strategy_id: strategyName,
       execution_mode,
-      message: `Webhook signal received for ${strategyName} on ${asset}. ${JSON.stringify(req.body)}`,
+      message: `Webhook signal received for ${strategyName} on ${asset}.${req.body.symbol ? ` (TV ticker: ${req.body.symbol})` : ''} ${JSON.stringify(req.body)}`,
       openTrade: null,
       previous_thesis: active_thesis || '',
       candles: [],

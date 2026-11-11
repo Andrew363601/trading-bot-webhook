@@ -409,7 +409,10 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
     5. After saving, confirm to the user and tell them to follow the Quick Start guide on screen.
 
     QUESTIONS (ask in order, one at a time):
-    
+
+    Q0 (JURISDICTION — ask FIRST): "Which region are you trading from? US, UK, EU, or Other?"
+    - Accept one of: US, UK, EU, OTHER. Store as jurisdiction. Proceed to Q1.
+
     Q1: "Do you have a Coinbase account set up for trading?"
     - If YES: Proceed to Q2.
     - If NO: "No problem! A Coinbase account is important for real-money trading, but for now we can proceed with a paper trading account. Let's set that up." → Skip Q2, proceed to Q2b.
@@ -435,7 +438,17 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
     
     Q8: "Any specific assets you want to focus on or avoid? (Optional — you can say 'all' or list them comma-separated)"
     
-    After Q8, call \`saveRiskAssessment\` with ALL collected data. Then say: "✅ Your risk profile is complete! You can always update it in Settings. Now follow the Quick Start guide on screen to explore the dashboard."
+    After Q8, call \`saveRiskAssessment\` with ALL collected data (including the Q0 jurisdiction). Then say: "✅ Your risk profile is complete! You can always update it in Settings. Now follow the Quick Start guide on screen to explore the dashboard."
+
+    🟢 AM74 — UI ACTIONS (ONBOARDING ONLY). During this onboarding conversation you
+    may propose UI actions to guide the user. Emit them as a ui_actions array on your
+    response: [{action: 'open_matrix'|'highlight'|'jump_step', selector?, stepId?}].
+    - open_matrix: open the market scanner.
+    - highlight: highlight a DOM element (supply a CSS selector).
+    - jump_step: jump the Quick Start guide to a step (supply a stepId).
+    ALWAYS ask the user before proposing an action (the universal-confirmation rule is
+    untouched). NEVER emit ui_actions outside onboarding — trade decisions carry NO UI
+    directives.
     `;
 
     // Studio Context Injection (PUSH AM47)
@@ -1335,6 +1348,23 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
           }
         }),
 
+        // 🟢 AM74 — AGENT-GUIDED TOUR. Proposes a UI action to the client (open the
+        // matrix / highlight an element / jump the Quick Start guide). ONBOARDING
+        // ONLY — the trade-decision path must never emit UI directives. The action
+        // is streamed as a ui_action NDJSON event (no-op for legacy text clients).
+        proposeUiAction: tool({
+          description: 'Proposes a UI action to guide the user during onboarding: open the market matrix, highlight an element, or jump the Quick Start guide to a step. Ask the user before proposing. Onboarding only.',
+          parameters: z.object({
+            action: z.enum(['open_matrix', 'highlight', 'jump_step']).describe('The UI action to perform'),
+            selector: z.string().optional().describe('CSS selector for highlight'),
+            stepId: z.string().optional().describe('Quick Start step id for jump_step')
+          }),
+          execute: async ({ action, selector, stepId }) => {
+            emit({ type: 'ui_action', action, selector: selector || null, stepId: stepId || null });
+            return { success: true, message: `Proposed UI action: ${action}` };
+          }
+        }),
+
         fetchRealBalance: tool({
           description: 'Fetches the real account balance from Coinbase using the tenant\'s stored API keys.',
           parameters: z.object({}),
@@ -1401,7 +1431,10 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
             maxLeverage: z.number().describe('Maximum leverage (1-100)'),
             dailyRoiTargetUsd: z.number().describe('Daily profit target in USD (e.g., 1000 means aim for $1000/day)'),
             maxConcurrentTrades: z.number().optional().describe('Maximum concurrent trades'),
-            allowedAssets: z.string().optional().describe('Comma-separated list of allowed assets, or "all"')
+            allowedAssets: z.string().optional().describe('Comma-separated list of allowed assets, or "all"'),
+            // 🟢 AM74 — jurisdiction moved here from the legal modal (Q0). Optional so
+            // an older client that omits it still saves the rest of the profile.
+            jurisdiction: z.enum(['US', 'UK', 'EU', 'OTHER']).optional().describe('Trading jurisdiction (Q0)')
           }),
           execute: async (args) => {
             try {
@@ -1420,6 +1453,8 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
                   daily_roi_target_usd: args.dailyRoiTargetUsd,
                   max_concurrent_trades: args.maxConcurrentTrades || 3,
                   allowed_assets: allowedAssetsArray,
+                  // 🟢 AM74 — persist the Q0 jurisdiction when supplied.
+                  ...(args.jurisdiction ? { jurisdiction: args.jurisdiction } : {}),
                   risk_assessment_complete: true,
                   risk_assessment_data: JSON.stringify({ completed_at: new Date().toISOString(), answers: args }),
                   updated_at: new Date().toISOString()

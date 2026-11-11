@@ -5,10 +5,13 @@
 
 import { useState } from 'react';
 import { Copy, Check } from 'lucide-react';
+// 🟢 AM74 — status → human copy (shared with WebhookCreator).
+import { webhookStatusCopy } from '../lib/webhook-status';
 
-export default function WebhookResultCard({ webhookUrl, tradingViewPayload, strategy, onDismiss }) {
+export default function WebhookResultCard({ webhookUrl, tradingViewPayload, strategy, status, onDismiss }) {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedPayload, setCopiedPayload] = useState(false);
+  const statusCopy = webhookStatusCopy(status);
 
   const copyToClipboard = async (text, setter) => {
     try {
@@ -41,6 +44,20 @@ export default function WebhookResultCard({ webhookUrl, tradingViewPayload, stra
           </p>
         </div>
       </div>
+
+      {/* 🟢 AM74 — status → human copy + next action (renders only when a status
+          is supplied; the activation card itself passes none). */}
+      {statusCopy && (
+        <div className={`mb-4 rounded-lg border px-4 py-3 text-xs ${
+          statusCopy.tone === 'ok' ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+            : statusCopy.tone === 'warn' ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+            : 'border-red-500/30 bg-red-500/10 text-red-300'
+        }`}>
+          <p className="font-bold">{statusCopy.title}</p>
+          <p className="mt-0.5">{statusCopy.message}</p>
+          <p className="mt-1 opacity-80">Next: {statusCopy.action}</p>
+        </div>
+      )}
 
       <div className="space-y-4">
         {/* Webhook URL */}

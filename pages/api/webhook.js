@@ -1,6 +1,8 @@
 // pages/api/webhook.js
 import { createClient } from '@supabase/supabase-js';
 import { executeTradeMCP } from '../../lib/execute-trade-mcp.js';
+// 🟢 AM74 — read-time repair: a bare-CDE-code row self-heals to its full id.
+import { resolveFullCdeId, isBareCdeCode } from '../../lib/cde-resolver.js';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL,
@@ -83,11 +85,19 @@ export default async function handler(req, res) {
       }
 
       // 1. Determine Mode from Dashboard for specific tenant and strategy
+      // 🟢 AM74 — READ-TIME REPAIR. A pre-AM74 row may carry a BARE CDE code
+      // (e.g. 'ETP') while the TradingView ticker is the full id (or vice-versa).
+      // Resolve the incoming symbol to its full id AND try the bare-code form so
+      // an old row self-heals without a migration. The lookup tries both forms.
+      const incomingSymbol = data.symbol || data.ticker;
+      const fullSymbol = resolveFullCdeId(incomingSymbol);
+      const bareSymbol = isBareCdeCode(incomingSymbol) ? incomingSymbol : String(incomingSymbol || '').split('-')[0];
+      const symbolCandidates = Array.from(new Set([incomingSymbol, fullSymbol, bareSymbol].filter(Boolean)));
       const { data: config, error: configErr } = await supabase
         .from('strategy_config')
         .select('execution_mode')
         .eq('tenant_id', tenant_id)
-        .eq('asset', data.symbol || data.ticker) // TradingView sometimes uses ticker
+        .in('asset', symbolCandidates) // TradingView sometimes uses ticker
         .eq('strategy', data.strategy_id || 'MANUAL')
         .eq('is_active', true)
         .maybeSingle();

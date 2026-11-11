@@ -357,9 +357,16 @@ app.post('/api/wake', async (req, res) => {
         const activeModel = await getActiveModel(supabase);
 
         // 🆕 Build tool declarations from gateway schemas
+        // 🟢 AM74 — UI-ACTIONS CAPABILITY NOTE (ONBOARDING ONLY). The agent may
+        // propose UI actions (open_matrix / highlight / jump_step) during
+        // ONBOARDING conversations only. This is a DESCRIPTION-ONLY capability
+        // note: the trade-decision response path must NEVER emit ui_actions, so
+        // no emission wiring is added here. The note documents the capability so
+        // the model does not invent an unsupported one.
+        const UI_ACTIONS_NOTE = ' [UI actions (open_matrix/highlight/jump_step) are ONBOARDING-ONLY and must never be emitted during trade decisions.]';
         const toolDefinitions = Object.entries(toolSchemas).map(([name, def]) => ({
           name,
-          description: `${def.description || ''}${def.timeframe ? ` [${def.timeframe.toUpperCase()} TIMEFRAME]` : ''}${def.tier ? ` (Tier ${def.tier})` : ''}`,
+          description: `${def.description || ''}${def.timeframe ? ` [${def.timeframe.toUpperCase()} TIMEFRAME]` : ''}${def.tier ? ` (Tier ${def.tier})` : ''}${UI_ACTIONS_NOTE}`,
           parameters: {
             type: 'object',
             properties: Object.fromEntries(

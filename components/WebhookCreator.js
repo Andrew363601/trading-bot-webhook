@@ -6,6 +6,9 @@
 import { useState, useRef, useEffect } from 'react';
 import { Loader2, ArrowRight, Send } from 'lucide-react';
 import { trackEvent } from '../lib/analytics';
+// 🟢 AM74 — status → human copy (shared with WebhookResultCard). Inert until a
+// caller passes a status; the landing widget renders nothing when absent.
+import { webhookStatusCopy } from '../lib/webhook-status';
 
 const CDE_ASSETS = [
   { label: 'Bitcoin (BTC CDE Futures)',  code: 'BIP', ticker: 'BTC' },
@@ -34,10 +37,12 @@ BTC, ETH, SOL, DOGE, LTC, AVAX, LINK, XRP, WLD
 Just type something like *"BTC RSI strategy"* to get started.`
 };
 
-export default function WebhookCreator({ onComplete }) {
+export default function WebhookCreator({ onComplete, status }) {
   const [step, setStep] = useState('initial');
   const [messages, setMessages] = useState([INITIAL_MESSAGE]);
   const [input, setInput] = useState('');
+  // 🟢 AM74 — optional status → copy. Renders nothing when no status is passed.
+  const statusCopy = webhookStatusCopy(status);
   const [loading, setLoading] = useState(false);
   const [asset, setAsset] = useState('');
   const [strategyName, setStrategyName] = useState('');
@@ -179,6 +184,18 @@ export default function WebhookCreator({ onComplete }) {
 
       {/* Messages */}
       <div className="h-80 overflow-y-auto p-6 space-y-4">
+        {/* 🟢 AM74 — optional status banner (inert unless a status is passed). */}
+        {statusCopy && (
+          <div className={`rounded-lg border px-4 py-3 text-xs ${
+            statusCopy.tone === 'ok' ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+              : statusCopy.tone === 'warn' ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+              : 'border-red-500/30 bg-red-500/10 text-red-300'
+          }`}>
+            <p className="font-bold">{statusCopy.title}</p>
+            <p className="mt-0.5">{statusCopy.message}</p>
+            <p className="mt-1 opacity-80">Next: {statusCopy.action}</p>
+          </div>
+        )}
         {messages.map((msg, i) => (
           <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
             <div className={`max-w-[85%] rounded-2xl px-5 py-3 text-sm leading-relaxed ${
