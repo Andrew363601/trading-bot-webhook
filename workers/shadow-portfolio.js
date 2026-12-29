@@ -936,11 +936,34 @@ async function processUnlabeledVetos() {
       // 🥇 Fetch paired signal scan for direction, price, regime
       const signal = await fetchPairedSignal(scan.id, asset);
 
-      let vetoPrice = signal?.price || null;
-      let vetoRegime = signal?.regime || null;
+      // 🟢 AM75 — gate vetoes write NO HERMES_NOTIFIED row, and the paired
+      // lookup can also surface a STALE hours-old scan. Treat a pair older
+      // than 30min (vs the veto time) as missing and fall back to the veto
+      // scan's OWN telemetry — the sniper stamps price / MARKET_STATE /
+      // macro_regime_oracle on every AM75 gate-veto row. This also fixes a
+      // pre-existing bug for ordinary brain vetoes whose paired signal has
+      // gone stale (wrong direction + wrong price grading).
+      const GATE_PAIR_MAX_AGE_MS = 30 * 60 * 1000;
+      let gateFallback = null;
+      const ownPrice = parseFloat(telemetry.price ?? telemetry.CURRENT_PRICE) || null;
+      const pairAgeMs = signal?.signalTime ? (new Date(vetoTime) - new Date(signal.signalTime)) : Infinity;
+      if (!signal || !(Number.isFinite(pairAgeMs) && pairAgeMs >= 0 && pairAgeMs <= GATE_PAIR_MAX_AGE_MS)) {
+        if (ownPrice || telemetry.MARKET_STATE) {
+          gateFallback = {
+            price: ownPrice,
+            regime: telemetry.macro_regime_oracle || null,
+            marketState: telemetry.MARKET_STATE || null,
+            signalTime: vetoTime
+          };
+        }
+      }
+      const resolvedSignal = gateFallback || signal;
+
+      let vetoPrice = resolvedSignal?.price || null;
+      let vetoRegime = resolvedSignal?.regime || null;
       // 🟢 PUSH AM21 — entry provenance source for the STAMP log.
-      let vetoPriceSrc = signal?.price ? 'signal' : null;
-      const signalDirection = inferSignalDirection(signal?.marketState, oracleReasoning);
+      let vetoPriceSrc = (gateFallback && ownPrice) ? 'veto_telemetry' : (resolvedSignal?.price ? 'signal' : null);
+      const signalDirection = inferSignalDirection(resolvedSignal?.marketState, oracleReasoning);
       const convictionScore = extractConvictionScore(telemetry, oracleReasoning);
 
       // Fallback: extract price from oracle_reasoning text if no signal scan found
@@ -1035,7 +1058,7 @@ async function processUnlabeledVetos() {
         // carry it before any candle fetch.
         let farEntry = vetoPrice;
         fillBasis = 'mid_legacy';
-        let lt = signal?.telemetry || {};
+        let lt = gateFallback ? telemetry : (signal?.telemetry || {});
         if (typeof lt === 'string') { try { lt = JSON.parse(lt); } catch (e) { lt = {}; } }
         const bestAsk = parseFloat(lt.best_ask) || null;
         const bestBid = parseFloat(lt.best_bid) || null;

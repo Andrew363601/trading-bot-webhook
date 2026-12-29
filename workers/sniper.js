@@ -38,6 +38,8 @@ import { fetchCandles, resolveGranularity } from '../lib/candles.js';
 // default candle path (a KRS id → HTTP failure), the asset never ticked, and the
 // strategy was dormant forever (no scans → no agent_session_logs → empty audit tab).
 import { getKrakenSpotTickers, resolveKrakenSpotProduct, getKrakenSpotOrderBook, summarizeKrakenSpotBook } from '../lib/providers/kraken-spot.js';
+// 🟢 AM75 — Lane×Regime Gate (pure verdict fn; the evidence reads + BLOCK writes live in the sniper).
+import { decideGate, GATE_DEFAULTS, pickGateSample } from '../lib/regime-gate.js';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL,
@@ -1021,11 +1023,133 @@ async function getScoredMemories(tenantId, asset, currentRegime, signalDirection
     }
 }
 
+// 🟢 AM75 — Lane×Regime Gate: evidence reads (model + empirical rollup) and the
+// BLOCK write path. All I/O lives here so lib/regime-gate.js stays pure.
+// READERS ARE NON-FATAL BY DESIGN: a null return degrades to "no evidence" →
+// ALLOW. An infra failure must never start blocking lanes.
+
+async function fetchGateModelSample(tenantId, asset, canonRegime, strategyId, modelFreshDays) {
+    try {
+        // calibration_models: tenant-scoped, regime exact (canonical label, no
+        // case games), strategy matched case-insensitively against the trainer's
+        // UPPER-normalized rows + the 'ANY' fallback bucket, fresh window on
+        // created_at. The trainer emits ONE ROW PER tf_pair under the same
+        // (tenant, asset, regime, strategy) key with identical created_at, so
+        // "freshest" cannot disambiguate — ratified order: exact-strategy row
+        // preferred, then larger sample_count, then last_trained desc.
+        const { data, error } = await supabase
+            .from('calibration_models')
+            .select('strategy, sample_count, metrics, last_trained')
+            .eq('tenant_id', tenantId)
+            .eq('asset', asset)
+            .eq('regime', canonRegime)
+            .in('strategy', [String(strategyId || '').toUpperCase(), 'ANY'])
+            .gte('created_at', new Date(Date.now() - modelFreshDays * 86400000).toISOString())
+            .order('sample_count', { ascending: false });
+        if (error) throw new Error(error.message);
+        const rows = data || [];
+        if (rows.length === 0) return null;
+        const upper = String(strategyId || '').toUpperCase();
+        const row = rows.find(r => r.strategy === upper) || rows[0];
+        const m = row.metrics || {};
+        const n = row.sample_count;
+        if (!Number.isFinite(n) || n <= 0) return null;
+        return {
+            source: 'model',
+            n,
+            expectancy: Number.isFinite(m.avg_pnl) ? m.avg_pnl : null,
+            capture: Number.isFinite(m.capture_ratio) ? m.capture_ratio : null,
+            winRate: Number.isFinite(m.win_rate) ? m.win_rate : null
+        };
+    } catch (e) {
+        console.warn(`[AM75-GATE] calibration_models read failed (ALLOW-degrading):`, e.message);
+        return null;
+    }
+}
+
+async function fetchGateRollupSample(tenantId, asset, canonRegime, strategyId, rollupDays) {
+    try {
+        // trade_logs: tenant/asset/regime/strategy (lower-case), closed trades,
+        // last 90d. Closed = exit_time NOT NULL per AM75 spec, PLUS the repo's
+        // proven guards (exit_price / pnl NOT NULL — the AM32 paper-poison
+        // lesson). Trades with a NULL regime label are EXCLUDED (ratified):
+        // folding them into a canon regime would poison the lane's evidence.
+        const { data, error } = await supabase
+            .from('trade_logs')
+            .select('strategy_id, pnl')
+            .eq('tenant_id', tenantId)
+            .eq('symbol', asset)
+            .eq('regime_at_entry', canonRegime)
+            .not('exit_time', 'is', null)
+            .not('exit_price', 'is', null)
+            .not('pnl', 'is', null)
+            .gte('created_at', new Date(Date.now() - rollupDays * 86400000).toISOString())
+            .limit(500);
+        if (error) throw new Error(error.message);
+        const lower = String(strategyId || '').toLowerCase();
+        const rows = (data || []).filter(t => String(t.strategy_id || '').toLowerCase() === lower);
+        if (rows.length === 0) return null;
+        let sum = 0, wins = 0, losses = 0;
+        for (const t of rows) {
+            const p = parseFloat(t.pnl);
+            if (!Number.isFinite(p)) continue;
+            sum += p;
+            if (p > 0) wins += p; else if (p < 0) losses += Math.abs(p);
+        }
+        const n = rows.length;
+        return {
+            source: 'empirical',
+            n,
+            expectancy: sum / n,
+            capture: losses > 0 ? wins / losses : null
+        };
+    } catch (e) {
+        console.warn(`[AM75-GATE] trade_logs rollup read failed (ALLOW-degrading):`, e.message);
+        return null;
+    }
+}
+
+async function executeGateBlock({ tenantId, config, params, canonRegime, decision, normalizedSignal, gateSample, gateVerdict, triggerTf }) {
+    // Exactly two writes, each independently failure-wrapped. NO brain wake,
+    // NO pre-scan row, NO strategy_config mutation (last_veto_time stays
+    // untouched — the cooldown ledger only records real vetoes).
+    decision.telemetry.MARKET_STATE = `RESONANT (${normalizedSignal === 'BUY' ? 'LONG' : 'SHORT'})`;
+    decision.telemetry.oracle_reasoning = `AM75 lane×regime gate BLOCK: ${normalizedSignal} signal from ${config.strategy} in ${canonRegime} rejected — realized evidence is negative (${gateVerdict.reason}, source ${gateSample?.source || 'none'}). No brain wake.`;
+    try {
+        await supabase.from('scan_results').insert([{
+            tenant_id: tenantId,
+            strategy: config.strategy,
+            asset: config.asset,
+            telemetry: decision.telemetry,
+            status: 'VETO',
+            evaluated_bar_time: newestClosedBarOpenTime(triggerTf)
+        }]);
+    } catch (e) {
+        console.warn(`[AM75-GATE] VETO scan insert failed:`, e.message);
+    }
+    try {
+        await supabase.from('risk_veto_log').insert([{
+            tenant_id: tenantId,
+            trade_id: null,
+            asset: config.asset,
+            side: normalizedSignal,
+            entry_price: parseFloat(decision.telemetry.CURRENT_PRICE ?? decision.telemetry.price) || null,
+            qty: params.qty || 1,
+            leverage: params.leverage ?? null,
+            reason: `AM75 lane×regime gate: BLOCK ${config.strategy} ${config.asset} ${canonRegime} n=${gateSample?.n ?? 0} exp=${Number.isFinite(gateSample?.expectancy) ? gateSample.expectancy.toFixed(2) : 'n/a'} pf=${Number.isFinite(gateSample?.capture) ? gateSample.capture.toFixed(2) : 'n/a'} (${gateSample?.source || 'none'})`,
+            execution_mode: config.execution_mode || 'PAPER'
+        }]);
+    } catch (e) {
+        console.warn(`[AM75-GATE] risk_veto_log insert failed:`, e.message);
+    }
+    await logAgentActivity(tenantId, "Sniper", config.asset, `AM75 gate BLOCKED ${normalizedSignal} ${config.strategy} in ${canonRegime}: ${gateVerdict.reason}. No brain wake.`, "RISK_VETO");
+}
+
 const tenantRAM = new Map(); // tenantId => { configs, lastMathRun, isProcessingMath, activeProductIds, trapLocks }
 
 function getTenantState(tenantId) {
     if (!tenantRAM.has(tenantId)) {
-        tenantRAM.set(tenantId, { configs: [], lastMathRun: {}, isProcessingMath: {}, lastEvalBar: {}, activeProductIds: [], trapLocks: new Map() });
+        tenantRAM.set(tenantId, { configs: [], lastMathRun: {}, isProcessingMath: {}, lastEvalBar: {}, activeProductIds: [], trapLocks: new Map(), regimeGateEnabled: false });
     }
     return tenantRAM.get(tenantId);
 }
@@ -1060,6 +1184,17 @@ export async function startSniper(tenantId) {
             const { data } = await supabase.from('strategy_config').select('*').eq('tenant_id', tenantId).eq('is_active', true);
             if (data) {
                 state.configs = data;
+                // 🟢 AM75 — gate master switch, refreshed on the 30s sync cadence.
+                // Non-fatal and DEFAULT OFF: a settings read failure must never
+                // start blocking lanes. FALSE = the gate is byte-for-byte inert.
+                try {
+                    const { data: gateSettings } = await supabase
+                        .from('tenant_settings')
+                        .select('regime_gate_enabled')
+                        .eq('tenant_id', tenantId)
+                        .single();
+                    state.regimeGateEnabled = gateSettings?.regime_gate_enabled === true;
+                } catch (e) { state.regimeGateEnabled = false; }
                 await logAgentActivity(tenantId, "Sniper", "N/A", `Synced ${data.length} active strategies.`, "CONFIG_SYNC");
                 
                 const newProductIds = [...new Set(data.map(c => {
@@ -1609,6 +1744,32 @@ export async function startSniper(tenantId) {
                         decision.telemetry.oracle_reasoning = `System in penalty box. Ignoring ${decision.signal} signal.`;
                     } else {
                         const normalizedSignal = (decision.signal === 'LONG' || decision.signal === 'BUY') ? 'BUY' : 'SELL';
+
+                        // 🟢 AM75 — Lane×Regime Gate: BINARY BLOCK|ALLOW execution-validity
+                        // check (ratified 2026-12-28: NO THROTTLING). Evidence = fresh
+                        // calibration_models row vs the 90d closed-trade rollup; larger n
+                        // wins (tie → model). ALLOW = zero behavior change beyond the
+                        // additive regime_gate telemetry key (no writes, no extra awaits).
+                        if (state.regimeGateEnabled) {
+                            const [modelSample, rollupSample] = await Promise.all([
+                                fetchGateModelSample(tenantId, config.asset, canonRegime, config.strategy, GATE_DEFAULTS.modelFreshDays),
+                                fetchGateRollupSample(tenantId, config.asset, canonRegime, config.strategy, GATE_DEFAULTS.rollupDays)
+                            ]);
+                            const gateSample = pickGateSample(modelSample, rollupSample);
+                            const gateVerdict = decideGate({ n: gateSample?.n, expectancy: gateSample?.expectancy, capture: gateSample?.capture, sample: gateSample?.source });
+                            decision.telemetry.regime_gate = {
+                                action: gateVerdict.action,
+                                source: gateSample?.source || 'none',
+                                n: gateSample?.n ?? 0,
+                                expectancy: gateSample?.expectancy ?? null,
+                                capture: gateSample?.capture ?? null
+                            };
+                            if (gateVerdict.action === 'BLOCK') {
+                                await executeGateBlock({ tenantId, config, params, canonRegime, decision, normalizedSignal, gateSample, gateVerdict, triggerTf });
+                                continue;
+                            }
+                        }
+
                         console.log(`[SNIPER-${tenantId}] Math signal detected for ${config.asset}. Fetching Core Memory & Waking Hermes...`);
                         
                         // 🟢 Pre-create scan_results row so scan_id can be passed to Hermes and agent_tool_calls
