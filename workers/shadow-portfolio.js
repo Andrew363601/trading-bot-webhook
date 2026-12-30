@@ -68,12 +68,39 @@ async function sendDiscordAlert(tenant_id, { title, description, color, fields =
         embed.description = desc;
         if (fields.length > 0) embed.fields = fields.filter(f => String(f.value ?? '').length <= 1024);
         if (imageUrl) embed.image = { url: imageUrl };
-        const resp = await fetch(webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ embeds: [embed] }) });
+        // 🟢 AM79 — bounded: a hung Discord socket must never stall the sweep.
+        const resp = await fetch(webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ embeds: [embed] }), signal: AbortSignal.timeout(DISCORD_FETCH_TIMEOUT_MS) });
         if (!resp.ok) {
             const body = await resp.text().catch(() => '');
             console.error(`[SHADOW DISCORD ERROR]: webhook returned ${resp.status}: ${body.slice(0, 200)}`);
         }
     } catch (e) { console.error("[SHADOW DISCORD] Alert Failed:", e.message); }
+}
+
+// 🟢 PUSH AM79 — liveness beacon. Written per sweep to the EXISTING
+// agent_session_logs table (no migration): SWEEP_START on entry, SWEEP_OK in
+// the finally block. Wedge detector (SWEEP_OK stale past one interval):
+//   select max(timestamp) from agent_session_logs
+//   where agent_name = 'shadow-portfolio' and log_type = 'SWEEP_OK';
+// tenant_id is NOT NULL + FK to tenants.id, so beacons carry the operator
+// tenant as the write context (ratified 2026-12-30); queries filter on
+// agent_name + log_type, never on tenant.
+const SWEEP_BEACON_TENANT_ID = '1e78c433-8da3-470a-a1d9-39fe6093950c';
+const SWEEP_BEACON_AGENT = 'shadow-portfolio';
+async function logSweepBeacon(logType, message) {
+    try {
+        const { error } = await supabase.from('agent_session_logs').insert([{
+            tenant_id: SWEEP_BEACON_TENANT_ID,
+            agent_name: SWEEP_BEACON_AGENT,
+            asset: 'SWEEP',
+            log_message: message,
+            log_type: logType,
+            timestamp: new Date().toISOString()
+        }]);
+        if (error) console.error(`[SHADOW] SWEEP beacon ${logType} failed:`, error.message);
+    } catch (e) {
+        console.error('[SHADOW] SWEEP beacon error:', e.message);
+    }
 }
 
 // AG2: fire a resolution embed when a sim resolves SAVED or MISSED (NEUTRAL skipped).
@@ -147,6 +174,40 @@ function isStalePending(vetoTime) {
   return Date.now() > t + SHADOW_HORIZON_MS + STALE_GRACE_MS;
 }
 
+// 🟢 PUSH AM79 — sweep hardening constants. The 2026-12-30 wedge was a lock
+// never released: one unbounded await left active=true and every later tick
+// returned silently. Every network await is now bounded, the lock carries a
+// TTL, a poisoned row is quarantined, and a liveness beacon lands per sweep.
+const CDP_FETCH_TIMEOUT_MS = 15 * 1000;      // per CDP candle attempt
+const DISCORD_FETCH_TIMEOUT_MS = 15 * 1000;  // per Discord webhook POST
+const SHADOW_ROW_TIMEOUT_MS = 60 * 1000;     // whole-row ceiling inside the sweep
+const SWEEP_LOCK_TTL_MS = 15 * 60 * 1000;    // 3 sweep intervals before reclaim
+const QUARANTINE_FAILURES = 3;               // consecutive failed sweeps → terminal
+const QUARANTINE_AGE_MS = 7 * 24 * 3600 * 1000; // PENDING older than 7d → terminal
+
+// 🟢 PUSH AM79 — wedged-row quarantine. AM71 vocabulary only (STALE_DATA /
+// NEUTRAL): a PENDING row that fails QUARANTINE_FAILURES sweeps in a row, or
+// is past 7 days and still PENDING (unresolvable inputs), resolves to the same
+// terminal state the AM71 stale guards use instead of being retried forever.
+function isQuarantineDue(vetoTime, failCount = 0) {
+  const t = new Date(vetoTime).getTime();
+  if (!Number.isFinite(t)) return false;
+  if (failCount >= QUARANTINE_FAILURES) return true;
+  return Date.now() > t + QUARANTINE_AGE_MS;
+}
+
+// 🟢 PUSH AM79 — per-row ceiling. Races the row against SHADOW_ROW_TIMEOUT_MS
+// so one slow row (hung socket / supabase query) can never stall the sweep.
+// The underlying promise is NOT cancelled — the race stops waiting on it; the
+// bounded fetches underneath settle on their own shortly after.
+function withTimeout(promise, ms, label = 'row') {
+  let timer;
+  const gate = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`row timeout after ${ms}ms — ${label}`)), ms);
+  });
+  return Promise.race([promise, gate]).finally(() => clearTimeout(timer));
+}
+
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 /**
@@ -156,7 +217,12 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
  * of the last attempt (caller handles !resp.ok).
  */
 async function fetchWithBackoff(url, options, logTag) {
-  let resp = await fetch(url, options);
+  // 🟢 AM79 — every attempt is bounded: a fresh AbortSignal per attempt caps a
+  // hung socket at CDP_FETCH_TIMEOUT_MS so the sweep lock can never sit on
+  // this await. (Fresh signal per retry — one shared signal would expire
+  // mid-ladder and abort the later retries instantly.)
+  const bounded = () => ({ ...options, signal: AbortSignal.timeout(CDP_FETCH_TIMEOUT_MS) });
+  let resp = await fetch(url, bounded());
   for (const delayMs of BACKOFF_DELAYS_MS) {
     if (resp.status !== 429) return resp;
     // Honor Retry-After if present and larger than our computed delay.
@@ -165,7 +231,7 @@ async function fetchWithBackoff(url, options, logTag) {
     if (Number.isFinite(ra) && ra * 1000 > waitMs) waitMs = ra * 1000;
     console.warn(`[SHADOW] Candle fetch ${logTag}: 429 — backing off ${waitMs}ms before retry`);
     await sleep(waitMs);
-    resp = await fetch(url, options);
+    resp = await fetch(url, bounded());
   }
   return resp;
 }
@@ -248,13 +314,13 @@ async function fetchCounterfactualCandles(symbol, startTime, hours = 6, tenantId
 
     // 🟢 AM24 — 429 backoff applied per format attempt (ISO ladder first, then
     // epoch ladder on format fallback). Non-429 failures fall through instantly.
-    let resp = await cbRequest({ token: `${generateCoinbaseToken('GET', isoPath, apiKey, apiSecret)}`, method: 'GET', path: `${isoPath}`, fetchImpl: (u, o) => fetchWithBackoff(u, o, spotSymbol) });
+    let resp = await cbRequest({ token: `${generateCoinbaseToken('GET', isoPath, apiKey, apiSecret)}`, method: 'GET', path: `${isoPath}`, fetchImpl: (u, o) => fetchWithBackoff(u, o, spotSymbol), timeoutMs: CDP_FETCH_TIMEOUT_MS });
     const isoStatus = resp.status;
     if (!resp.ok) {
       const isoBody = await resp.text().catch(() => '');
       console.error(`[SHADOW] Candle fetch ${spotSymbol}: ISO FAILED ${isoStatus} ${isoBody.slice(0, 200)} — ${paramsSuffix()}`);
       const epochPathStr = epochPath;
-      resp = await cbRequest({ token: `${generateCoinbaseToken('GET', epochPathStr, apiKey, apiSecret)}`, method: 'GET', path: `${epochPathStr}`, fetchImpl: (u, o) => fetchWithBackoff(u, o, spotSymbol) });
+      resp = await cbRequest({ token: `${generateCoinbaseToken('GET', epochPathStr, apiKey, apiSecret)}`, method: 'GET', path: `${epochPathStr}`, fetchImpl: (u, o) => fetchWithBackoff(u, o, spotSymbol), timeoutMs: CDP_FETCH_TIMEOUT_MS });
       console.error(`[SHADOW] Candle fetch ${spotSymbol}: ISO→${isoStatus}, epoch→${resp.status}`);
       if (!resp.ok) {
         const body = await resp.text().catch(() => '');
@@ -694,6 +760,10 @@ function extractConvictionScore(telemetry, oracleReasoning) {
   }
 
 let active = false;
+// 🟢 PUSH AM79 — lock start timestamp (TTL reclaim) + per-scan failure ledger
+// (quarantine input: scan.id → consecutive failed sweeps).
+let sweepStartedAt = 0;
+const sweepFailures = new Map();
 
 // 🟢 PUSH AL — admission check shared by PENDING inserts and resolution updates.
 // Same overlap block as the AK2 block below, but the candidate's window end is
@@ -848,9 +918,28 @@ async function insertPendingTicket({ scan, asset, signalDirection, vetoPrice, ve
 }
 
 async function processUnlabeledVetos() {
-  if (active) return;
+  // 🟢 PUSH AM79 — timestamped sweep lock. A bare boolean could wedge the
+  // worker forever (one never-settling await → active stuck true → every later
+  // tick returned silently, the 2026-12-30 incident). Now: skips are logged,
+  // and a lock older than SWEEP_LOCK_TTL_MS is reclaimed LOUDLY. Row writes
+  // are idempotent (dup/verdict guards), so a benign overlap is visible, not
+  // dangerous.
+  if (active && Date.now() - sweepStartedAt < SWEEP_LOCK_TTL_MS) {
+    console.warn(`[SHADOW] Sweep skipped — previous sweep still running (started ${new Date(sweepStartedAt).toISOString()}).`);
+    return;
+  }
+  if (active) {
+    console.error(`[SHADOW] SWEEP LOCK STALE ${Math.round((Date.now() - sweepStartedAt) / 60000)}m — reclaiming; prior sweep presumed wedged on an unresolved await.`);
+  }
   active = true;
+  sweepStartedAt = Date.now();
 
+  // 🟢 AM79 — beacon is fire-and-forget: logSweepBeacon never rejects (fully
+  // guarded) and an unbounded await here would re-open the wedge class the
+  // timestamped lock exists to close.
+  logSweepBeacon('SWEEP_START', `sweep started (lock TTL ${SWEEP_LOCK_TTL_MS / 60000}m)`);
+
+  let sweepRows = 0, sweepResolved = 0;
   try {
     const cutoff = new Date(Date.now() - 48 * 3600 * 1000).toISOString(); // 48h window
 
@@ -919,6 +1008,35 @@ async function processUnlabeledVetos() {
       // Path B (AM7b debug, AM21 heal, resolution merge) reference pendingRow.
       const pendingRow = pendingByScanId.get(scan.id) || null;
 
+      // 🟢 AM79 — wedged-row quarantine (AM71 vocabulary): a PENDING row that
+      // keeps failing sweeps (throws/timeouts) or is past 7 days still PENDING
+      // resolves STALE_DATA/NEUTRAL instead of being retried forever. Checked
+      // BEFORE the body runs — a row the body could never reach is exactly the
+      // wedge class the AM71 in-body guards cannot see.
+      const qFailCount = sweepFailures.get(scan.id) || 0;
+      if (pendingRow && isQuarantineDue(vetoTime, qFailCount)) {
+        // 🟢 AM79 — the write is bounded + caught: it sits OUTSIDE the per-row
+        // try, so an unbounded supabase await here would hold the sweep lock.
+        try {
+          const qExitTime = new Date(new Date(vetoTime).getTime() + SHADOW_HORIZON_MS).toISOString();
+          const qWrite = supabase
+            .from('shadow_portfolio')
+            .update({ verdict: 'NEUTRAL', sim_exit_time: qExitTime, sim_exit_reason: 'STALE_DATA' })
+            .eq('id', pendingRow.id);
+          const { error: qErr } = await withTimeout(qWrite, SHADOW_ROW_TIMEOUT_MS, `quarantine write scan ${scan.id}`);
+          if (qErr) {
+            console.error(`[SHADOW] QUARANTINE write failed ${asset} scan ${scan.id}:`, qErr.message);
+          } else {
+            sweepResolved++;
+            sweepFailures.delete(scan.id);
+            console.warn(`[SHADOW] QUARANTINE ${asset} scan ${scan.id}: PENDING after ${qFailCount} failed sweep(s), age ${Math.round((Date.now() - new Date(vetoTime).getTime()) / 3600000)}h — resolved STALE_DATA/NEUTRAL.`);
+          }
+        } catch (qEx) {
+          console.error(`[SHADOW] QUARANTINE ${asset} scan ${scan.id} error:`, qEx.message);
+        }
+        continue;
+      }
+
       // 🟢 AM2b — freshness gate for the WHOLE scan. Fossils (no ticket yet) are
       // never graded (Path A or B), never inserted, never pinged — they age out.
       // Existing PENDING rows bypass: they must keep resolving.
@@ -926,10 +1044,17 @@ async function processUnlabeledVetos() {
       const vetoAgeMs = Date.now() - new Date(vetoTime).getTime();
       if (!Number.isFinite(vetoAgeMs) || (vetoAgeMs > 2 * 3600 * 1000 && !pendingByScanId.has(scan.id))) continue;
 
+      // 🟢 AM79 — count the row once it survives the cheap gates (beacon metric).
+      sweepRows++;
+
       // 🟢 AM2c — per-scan containment: one poisoned scan (invalid date throwing
       // RangeError deeper in the loop) must not kill the whole sweep every tick.
       // Mirrors the autopsy loop's per-row guard. Body indentation unchanged.
+      // 🟢 AM79 — the body ALSO runs under a SHADOW_ROW_TIMEOUT_MS ceiling: the
+      // AM2c guard only catches throws, but the wedge class is an await that
+      // never settles. The race rejects → the catch → the sweep moves on.
       try {
+      await withTimeout((async () => {
       const telemetry = scan.telemetry || {};
       const oracleReasoning = telemetry.oracle_reasoning || '';
 
@@ -1142,7 +1267,7 @@ async function processUnlabeledVetos() {
             configFracs: simParams, entrySrc: vetoPriceSrc
           });
           if (insRow && insRow.id) pendingByScanId.set(scan.id, insRow); // same-tick resolution must find it
-          else if (insRow === false) continue; // open cap hit — skip entirely
+          else if (insRow === false) return; // open cap hit — skip this row (arrow: return == continue)
         }
 
         // 🟢 PUSH AM21 — SELF-HEAL at re-eval: retroactively repair PENDING rows
@@ -1244,9 +1369,9 @@ async function processUnlabeledVetos() {
                   configFracs: simParams, entrySrc: vetoPriceSrc
                 });
                 if (insRow && insRow.id) pendingByScanId.set(scan.id, insRow);
-                else if (insRow === false) continue; // open cap hit — skip entirely
+                else if (insRow === false) return; // open cap hit — skip this row
               }
-              continue;
+              return;
             }
           }
 
@@ -1302,7 +1427,7 @@ async function processUnlabeledVetos() {
             // fall through to the resolution write (do NOT continue)
           } else {
             console.warn(`[SHADOW] ${asset} scan ${scan.id}: candle fetch failed — ticket stays PENDING for retry`);
-            continue; // NO NEUTRAL insert/update — retry next tick
+            return; // NO NEUTRAL insert/update — retry next tick
           }
         }
       }
@@ -1350,7 +1475,7 @@ async function processUnlabeledVetos() {
       // is still allowed. Path A (real-trade grading) sets tradeLogId instead.
       if (!simExitReason && !tradeLogId) {
         console.warn(`[SHADOW] ${asset} scan ${scan.id}: sim did not resolve — ticket stays PENDING`);
-        continue;
+        return;
       }
 
       // 🟢 AM2h — sim_params write hardening: merge instead of overwrite, and
@@ -1402,6 +1527,7 @@ async function processUnlabeledVetos() {
         } else {
           const amount = savedAmount > 0 ? `SAVED ${savedAmount.toFixed(2)} pts` : missedAmount > 0 ? `MISSED ${missedAmount.toFixed(2)} pts` : 'NEUTRAL';
           console.log(`[SHADOW] ✅ ${asset} VETO ${scan.id} @ ${vetoTime}: ${signalDirection} → ${verdict} (${amount}) [PENDING→resolved]`);
+          sweepResolved++;
           // AG2: Discord resolution notification (SAVED/MISSED only; NEUTRAL skipped).
           await notifyShadowResolution({
             tenant_id: scan.tenant_id,
@@ -1420,7 +1546,7 @@ async function processUnlabeledVetos() {
             actual_move_pct: actualMovePct
           });
         }
-        continue;
+        return;
       }
 
       // 4. INSERT shadow_portfolio record (no PENDING row existed — first resolution)
@@ -1473,6 +1599,7 @@ async function processUnlabeledVetos() {
       } else {
         const amount = savedAmount > 0 ? `SAVED ${savedAmount.toFixed(2)} pts` : missedAmount > 0 ? `MISSED ${missedAmount.toFixed(2)} pts` : 'NEUTRAL';
         console.log(`[SHADOW] ✅ ${asset} VETO ${scan.id} @ ${vetoTime}: ${signalDirection} → ${verdict} (${amount})`);
+        sweepResolved++;
         // AG2: Discord resolution notification (SAVED/MISSED only; NEUTRAL skipped).
         await notifyShadowResolution({
           tenant_id: scan.tenant_id,
@@ -1491,15 +1618,24 @@ async function processUnlabeledVetos() {
           actual_move_pct: actualMovePct
         });
       }
+      })(), SHADOW_ROW_TIMEOUT_MS, `scan ${scan.id} (${scan.asset})`);
       } catch (scanErr) {
-        console.error(`[SHADOW] Scan ${scan.id} (${scan.asset}) failed — skipped:`, scanErr.message);
+        // 🟢 AM79 — quarantine ledger + loud context: asset, scan, tenant,
+        // failure count, and the stack (a message-only line hid the wedge class
+        // in the 2026-12-30 incident).
+        sweepFailures.set(scan.id, (sweepFailures.get(scan.id) || 0) + 1);
+        console.error(`[SHADOW] Scan ${scan.id} (${scan.asset}, tenant ${scan.tenant_id}) failed — skipped (sweep failure #${sweepFailures.get(scan.id)}):`, scanErr.message, '\n', scanErr.stack);
         continue;
       }
     }
   } catch (e) {
-    console.error('[SHADOW] Fatal:', e.message);
+    console.error('[SHADOW] Fatal:', e.message, '\n', e.stack);
   } finally {
     active = false;
+    // 🟢 AM79 — SWEEP_OK is the wedge detector (see logSweepBeacon doc). Also
+    // fire-and-forget: active is already false, so a slow beacon can never hold
+    // the lock, and its internal guards swallow any failure.
+    logSweepBeacon('SWEEP_OK', `sweep finished rows=${sweepRows} resolved=${sweepResolved} quarantined=${sweepFailures.size}`);
   }
 }
 
