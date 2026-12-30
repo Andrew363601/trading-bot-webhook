@@ -44,7 +44,14 @@ const STATE_DIR = join(here, '.cache', 'venue-flow-state');
 
 const DEFAULT_SYMBOLS = ['ETH-SPOT-KRS', 'XRP-PERP-KRF', 'SOL-PERP-KRF'];
 const SIX_HOUR_SEC = 21600;
-const CUTOFF_DAYS = 90;      // AM78-aligned
+// Backfill window: 90d (AM78-aligned) by default; --days=N shortens it
+// (e.g. --days=30 for a quick test backfill). The delta cron tops up either way.
+const CUTOFF_DAYS_DEFAULT = 90;
+const CUTOFF_DAYS = (() => {
+  const d = process.argv.find((a) => a.startsWith('--days='));
+  const n = d ? Number(d.slice('--days='.length)) : NaN;
+  return Number.isFinite(n) && n > 0 && n <= 90 ? n : CUTOFF_DAYS_DEFAULT;
+})();
 const SPOT_PACE_MS = 1500;   // Kraken historical-data guide: Trades 1–2s
 const KF_PACE_MS = 1500;
 const SPOT_TRADES_URL = 'https://api.kraken.com/0/public/Trades';
