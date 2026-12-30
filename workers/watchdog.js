@@ -126,6 +126,15 @@ const getAssetMetrics = (symbol, krakenProduct = null, krakenFuturesProduct = nu
             tickSize: (Number.isFinite(inc) && inc > 0) ? inc : 0.01
         };
     }
+    // 🟢 AM76 — Kraken SPOT guard: spot ids trade 1:1 units, so multiplier is
+    // exactly 1.0 BEFORE any table walk. Mirrors AM71 in lib/asset-contract-size.js.
+    // The table below is COINBASE PERP contract sizing; its ETH substring
+    // multiplier (0.1) must never touch a -SPOT-KRS id — that mis-stamped every
+    // watchdog-closed ETH spot trade at 1/10 PnL (live repro: trade #4283 wrote
+    // $13.60 for a $136.00 move on 2026-12-29).
+    if (String(symbol).toUpperCase().includes('-SPOT-')) {
+        return { multiplier: 1.0, tickSize: 0.01 };
+    }
     let multiplier = 1.0; let tickSize = 0.01;
     if (symbol.includes('ETP') || symbol.includes('ETH')) { multiplier = 0.1; tickSize = 0.50; }
     else if (symbol.includes('BIT') || symbol.includes('BIP') || symbol.includes('BTC')) { multiplier = 0.01; tickSize = 5.00; }
