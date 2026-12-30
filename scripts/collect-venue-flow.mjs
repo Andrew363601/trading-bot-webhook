@@ -85,7 +85,7 @@ async function getWithRetry(url, paceMs, attempts = 4) {
     await krSpotRateLimiter.acquire();
     let resp;
     try {
-      resp = await fetch(url, { headers: { 'User-Agent': 'Nexus-Terminal' } });
+      resp = await fetch(url, { headers: { 'User-Agent': 'Nexus-Terminal', 'Connection': 'close' } });
     } catch (e) {
       await sleep(2000 * (i + 1));
       continue;
@@ -108,7 +108,12 @@ async function getWithRetry(url, paceMs, attempts = 4) {
 async function collectSpot(symbol, entry, cutoffSec, endSec) {
   const pair = entry.nativeSymbol;
   const state = loadState(symbol);
-  let cursor = state?.since != null ? String(state.since) : String(cutoffSec);
+  // Kraken `since` is NANOSECONDS. Normalize any cursor that predates that
+  // convention: a raw seconds value (< 1e12) gets scaled up. Without this the
+  // first page asks for trades from 1970, returns empty, and we exit early
+  // believing we're caught up (seen live 2026-12-30).
+  const toNs = (v) => (Number(v) < 1e12 ? Math.round(Number(v) * 1e9) : Number(v));
+  let cursor = state?.since != null ? String(toNs(state.since)) : String(Math.round(cutoffSec * 1e9));
   if (state?.since != null) console.log(`  resuming from saved cursor ${state.since}`);
 
   const bars = new Map();
@@ -119,7 +124,12 @@ async function collectSpot(symbol, entry, cutoffSec, endSec) {
     calls++;
     const err = Array.isArray(json?.error) ? json.error : [];
     if (err.length) throw new Error(`Kraken error: ${err.join('; ')}`);
-    const rows = json?.result?.[pair] || [];
+    // Kraken keys the result by its INTERNAL pair form (e.g. XETHZUSD for
+    // ETHUSD) — resolve whatever key came back instead of assuming the
+    // requested symbol. First non-'last' key is the trade array.
+    const result = json?.result || {};
+    const dataKey = Object.keys(result).find((k) => k !== 'last');
+    const rows = (dataKey != null ? result[dataKey] : null) || [];
     const nextCursor = json?.result?.last != null ? String(json.result.last) : null;
 
     for (const t of rows) {
@@ -338,7 +348,7 @@ async function main() {
   }
 
   console.log(`\n[AM80] done — ${failures ? `${failures} symbol(s) FAILED` : 'all symbols OK'}. Migration 066 must already be applied (operator lane).`);
-  process.exit(failures ? 1 : 0);
+    process.exit(failures ? 1 : 0);
 }
 
 main().catch((e) => {
