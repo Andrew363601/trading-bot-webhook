@@ -71,7 +71,13 @@ const strip = (t) => { const { exit_source, exit_reason, ...rest } = t; return r
 check('trade count equal', oldRes.trades.length === newRes.trades.length, `${oldRes.trades.length} vs ${newRes.trades.length}`);
 check('trades byte-equal (ignoring additive exit_source)', JSON.stringify(oldRes.trades.map(strip)) === JSON.stringify(newRes.trades.map(strip)));
 check('equity_curve byte-equal', JSON.stringify(oldRes.equity_curve) === JSON.stringify(newRes.equity_curve));
-const stripSummary = (s) => { const { regime_exits_applied, ...rest } = s; return rest; };
+// AM80: the summary now also carries provenance fields the whole-run labeler
+// change legitimately moves (version value + additive coverage echo). Strip
+// them alongside regime_exits_applied — trades/equity stay byte-asserted.
+const stripSummary = (s) => {
+  const { regime_exits_applied, regime_proxy_version, canon_flow_coverage, ...rest } = s;
+  return rest;
+};
 check('summary byte-equal (ignoring additive regime_exits_applied)', JSON.stringify(stripSummary(oldRes.summary)) === JSON.stringify(stripSummary(newRes.summary)));
 
 let pass = 0;
