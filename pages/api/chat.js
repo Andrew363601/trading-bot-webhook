@@ -1711,9 +1711,22 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
           continue;
         }
         let args;
-        try {
-          args = JSON.parse(tc.function.arguments);
-        } catch {
+        // AM81 — tool-arg normalization: some OpenRouter providers emit
+        // function.arguments as an already-parsed object instead of the
+        // OpenAI-standard JSON string. JSON.parse([object Object]) throws,
+        // and the old silent `args = {}` fallback ran tools argument-less
+        // (surfaced as "Invalid strategy name \"\"" on runBacktest).
+        if (typeof tc.function.arguments === 'string') {
+          try {
+            args = JSON.parse(tc.function.arguments);
+          } catch (e) {
+            console.warn(`[CHAT tool-args] unparseable arguments for ${tc.function.name}:`, String(tc.function.arguments).slice(0, 300));
+            args = {};
+          }
+        } else if (tc.function.arguments && typeof tc.function.arguments === 'object') {
+          args = tc.function.arguments;
+        } else {
+          console.warn(`[CHAT tool-args] ${tc.function.name}: arguments missing or wrong type (${typeof tc.function.arguments})`);
           args = {};
         }
         // PUSH AM52b2 — record the tool ticker line before execution.
