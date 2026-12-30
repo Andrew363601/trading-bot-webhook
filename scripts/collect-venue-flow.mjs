@@ -178,8 +178,11 @@ async function collectFutures(symbol, entry, cutoffSec, endSec) {
     const url = `${KF_HISTORY_URL}?symbol=${encodeURIComponent(sym)}${lastTime ? `&lastTime=${encodeURIComponent(lastTime)}` : ''}`;
     const json = await getWithRetry(url, KF_PACE_MS);
     calls++;
-    if (json?.status !== 'success' || !Array.isArray(json?.history)) {
-      throw new Error(`apiv3 history error: ${json?.error || json?.status || 'unknown'}`);
+    // The apiv3 envelope puts the status in `result` (docs + live probe:
+    // {"result":"success","serverTime":...}) — `status` was always undefined,
+    // so even healthy responses threw "apiv3 history error: unknown".
+    if (json?.result !== 'success' || !Array.isArray(json?.history)) {
+      throw new Error(`apiv3 history error: ${json?.error || json?.result || 'unknown'}`);
     }
     const rows = json.history;
     for (const t of rows) {
