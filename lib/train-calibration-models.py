@@ -48,7 +48,7 @@ MIN_TRANSITION_SAMPLES = 5
 MIN_EXPECTANCY_SAMPLES = 10
 SHRINKAGE_K = 5
 
-# 🟢 Synthetic-era guard — trainer only learns from the last 30 days of real
+# 🟢 Synthetic-era guard — trainer only learns from the last 90 days of real
 # trades. The qty=100 backfill era (synthetic rows, entry_price=0) must never
 # re-enter the dollar heads: one poisoned bucket shifts expected_pnl for every
 # geometry it shares. Applied to all three loaders (real trades, veto ledger,
@@ -57,7 +57,10 @@ SHRINKAGE_K = 5
 # URL query string, so the raw-interpolated PostgREST filter (sb_get appends
 # filters unquoted) hit Postgres 22007 -> HTTP 400 on every cron tick. Z is
 # ISO-8601, URL-safe, and accepted by timestamptz.
-CUTOFF = (datetime.now(timezone.utc) - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
+# 🟢 AM78 — 90d window, aligned with the AM75 gate's 90-day empirical evidence
+# window (lib/regime-gate.js rollupDays: 90) so trainer and gate read the same
+# book. At 30d only BIP cleared the n=20 write gate; ETH/SOL/XRP never trained.
+CUTOFF = (datetime.now(timezone.utc) - timedelta(days=90)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 # ─────────────────────────────────────────────────────────────
