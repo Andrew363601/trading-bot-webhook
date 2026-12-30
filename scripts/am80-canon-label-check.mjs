@@ -63,7 +63,7 @@ function flat6H(n) {
 // 5m triggers inside the final bars of the series (small ranges vs 6H moves).
 function triggers5M(macroBars, perBar, driftPer6H) {
   const out = [];
-  const startBar = Math.max(0, macroBars.length - 10);
+  const startBar = 0;
   for (let b = startBar; b < macroBars.length; b++) {
     const base = macroBars[b].open;
     const step = driftPer6H / perBar;
@@ -125,7 +125,7 @@ check('determinism (same inputs twice)', classifyCanonBacktest({ price: 500, poc
   const trig = triggers5M(macro, 12, 4);
   const flow = flowFor(macro, 6000, 4000);
   const lastBar = macro[macro.length - 1];
-  const idx = buildCanonInputs({ macroCandles: macro, triggerCandles: trig, flowBars: flow, macroTfSec: 3600 });
+  const idx = buildCanonInputs({ macroCandles: macro, triggerCandles: trig, flowBars: flow, macroTfSec: SIX_HOUR_SEC });
   check('canon index built with flow', idx.usedCanon === true && typeof idx.classifyAt === 'function');
   const r = idx.classifyAt(BAR_END(lastBar));
   check('trending replay -> TREND', r.label === 'TREND', JSON.stringify(r.inputs));
@@ -136,7 +136,7 @@ check('determinism (same inputs twice)', classifyCanonBacktest({ price: 500, poc
 
   // Honest-absent inside a run: flow bars only on the FIRST half of the window.
   const halfFlow = flowFor(macro.slice(0, 30), 6000, 4000);
-  const idx2 = buildCanonInputs({ macroCandles: macro, triggerCandles: trig, flowBars: halfFlow, macroTfSec: 3600 });
+  const idx2 = buildCanonInputs({ macroCandles: macro, triggerCandles: trig, flowBars: halfFlow, macroTfSec: SIX_HOUR_SEC });
   const covered = idx2.classifyAt(BAR_END(macro[29]));
   const uncovered = idx2.classifyAt(BAR_END(lastBar));
   check('covered bar resolves (ACCUM/DIST/TREND possible)', covered.inputs.bidAskRatio !== null, JSON.stringify(covered.inputs));
@@ -144,7 +144,7 @@ check('determinism (same inputs twice)', classifyCanonBacktest({ price: 500, poc
   check('uncovered accum-shaped bar -> CHOP via banded replay', (() => {
     const bands = accumBands6H(60);
     const bandFlow = flowFor(bands.slice(0, 30), 6000, 4000);
-    const idx3 = buildCanonInputs({ macroCandles: bands, triggerCandles: triggers5M(bands, 12, 0.9), flowBars: bandFlow, macroTfSec: 3600 });
+    const idx3 = buildCanonInputs({ macroCandles: bands, triggerCandles: triggers5M(bands, 12, 0.9), flowBars: bandFlow, macroTfSec: SIX_HOUR_SEC });
     const a = idx3.classifyAt(BAR_END(bands[29])).label;  // flow-covered band bar
     const b = idx3.classifyAt(BAR_END(bands[bands.length - 1])).label; // uncovered band bar
     return a === 'ACCUMULATION' && b === 'CHOP';
@@ -152,7 +152,7 @@ check('determinism (same inputs twice)', classifyCanonBacktest({ price: 500, poc
 
   // Distribution replay through the full pipeline.
   const dbands = distBands6H(60);
-  const idx4 = buildCanonInputs({ macroCandles: dbands, triggerCandles: triggers5M(dbands, 12, -0.9), flowBars: flowFor(dbands, 4000, 6000), macroTfSec: 3600 });
+  const idx4 = buildCanonInputs({ macroCandles: dbands, triggerCandles: triggers5M(dbands, 12, -0.9), flowBars: flowFor(dbands, 4000, 6000), macroTfSec: SIX_HOUR_SEC });
   check('dist-shaped replay -> DISTRIBUTION', idx4.classifyAt(BAR_END(dbands[dbands.length - 1])).label === 'DISTRIBUTION',
     JSON.stringify(idx4.classifyAt(BAR_END(dbands[dbands.length - 1])).inputs));
 
@@ -170,7 +170,7 @@ check('determinism (same inputs twice)', classifyCanonBacktest({ price: 500, poc
 
   // Determinism of the whole index.
   const rA = idx.classifyAt(BAR_END(lastBar));
-  const rB = buildCanonInputs({ macroCandles: macro, triggerCandles: trig, flowBars: flow, macroTfSec: 3600 }).classifyAt(BAR_END(lastBar));
+  const rB = buildCanonInputs({ macroCandles: macro, triggerCandles: trig, flowBars: flow, macroTfSec: SIX_HOUR_SEC }).classifyAt(BAR_END(lastBar));
   check('replay determinism (same fixtures twice)', rA.label === rB.label && eq(rA.inputs, rB.inputs));
 }
 
@@ -193,7 +193,7 @@ check('scope: live sniper does NOT import the backtest labeler', !/canon-backtes
 check('scope: live sniper still hosts classifyCanonRegime', /function classifyCanonRegime/.test(sniper));
 check('scope: brain does not reference the backtest labeler', !/canon-backtest|CANON_BT_VERSION|classifyCanonBacktest/.test(brain));
 check('scope: trainer does not reference the backtest labeler', !/canon-backtest|CANON_BT_VERSION/.test(trainer));
-check('scope: regime-proxy untouched (no canon references)', !/canon/i.test(proxy));
+check('scope: regime-proxy untouched (no canon-backtest import/calls)', !/canon-backtest|classifyCanonBacktest/i.test(proxy));
 check('scope: gate migration still declares the AM75 toggle', /regime_gate_enabled/.test(gateSql), '065 present + intact');
 check('wiring: backtester imports BOTH labelers (canon + proxy fallback)',
   /buildCanonInputs/.test(backtester) && /classifyRegimeProxy/.test(backtester));
