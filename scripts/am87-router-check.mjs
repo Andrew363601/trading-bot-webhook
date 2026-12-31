@@ -99,7 +99,7 @@ check('router block runs BEFORE pre-scan creation and before AM75 gate', (() => 
     return ri > -1 && gate > ri && pre > gate;
 })());
 check('router only touches router_managed configs & requires master toggle', sniper.includes("if (state.strategyRouterEnabled && params.router_managed === true)"));
-check('single-host rotation evaluates params.router_candidates on shared candles', sniper.includes('params.router_candidates') && sniper.includes('evaluateStrategy(c.strategy, { macro: macroCandles, trigger: triggerCandles }'));
+check('single-host rotation evaluates params.router_candidates on shared candles and honors enabled:false standby toggle', sniper.includes('params.router_candidates.filter(c => c.enabled !== false)') && sniper.includes('evaluateStrategy(c.strategy, { macro: macroCandles, trigger: triggerCandles }'));
 check('rotation adopts winner decision & signal or nulls non-winner outcomes', sniper.includes("if (outcome !== 'ROUTED') decision.signal = null;") && sniper.includes("decision = { ...winnerCand.eval, telemetry: { ...(winnerCand.eval.telemetry || {}) } };"));
 check('normal tail writes host scan row with telemetry.strategy_router (no special VETO/insert)', !sniper.includes("telemetry: suppTelemetry"));
 check('router open-position check blocks stacking with ROUTER_POSITION_OPEN outcome', sniper.includes("outcome = 'ROUTER_POSITION_OPEN'") && sniper.includes('openRouterPos'));

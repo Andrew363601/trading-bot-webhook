@@ -136,7 +136,7 @@ export default async function handler(req, res) {
       // If user explicitly toggles a strategy, clear any automated billing pause flag
       updateData.billing_paused = false;
     }
-    updateData.updated_at = new Date().toISOString();
+    updateData.last_updated = new Date().toISOString();
     updateData.tenant_id = actualTenantId; // Security: Ensure tenant_id is preserved
 
     // Update the config

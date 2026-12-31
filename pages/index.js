@@ -16,6 +16,7 @@ import {
 import { hasStudioAccess } from '../lib/entitlements.js';
 import AuthGuard from '../components/AuthGuard';
 import MarketScanner from '../components/MarketScanner';
+import StrategyGroupsPanel from '../components/StrategyGroupsPanel';
 import QuickStartGuide from '../components/QuickStartGuide';
 // 🟢 AM74 — shared legal-terms modal (auth.js + index.js render the same text).
 import LegalTermsModal from '../components/LegalTermsModal';
@@ -350,6 +351,9 @@ function DashboardContent() {
       // market_type is derived from the venue; the *_pct/quantity keys are UI labels.
       if (LEGACY_PARAM_KEYS.includes(key)) continue;
       const value = params[key];
+      // AM88: never render structured engine/router objects (router_candidates,
+      // router_seed, regime_params) as text inputs — saving them corrupts arrays.
+      if (value !== null && typeof value === 'object' && !(('default' in value) && ('type' in value))) continue;
       if (typeof value === 'object' && value !== null && 'default' in value && 'type' in value) {
         normalized[key] = value;
       } else if (TF_SELECT_CONFIG[key]) {
@@ -1127,6 +1131,13 @@ function DashboardContent() {
   };
 
   const openStrategyEditor = (strat) => {
+    // AM88 — router host rows open the plain-language Group Settings editor in
+    // StrategyGroupsPanel instead of the raw field editor (protects router_candidates).
+    if (strat?.parameters?.router_managed === true) {
+      document.getElementById('strategy-groups-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      window.dispatchEvent(new CustomEvent('nexus:edit-router-group', { detail: { configId: strat.id } }));
+      return;
+    }
     setEditingStrategy(strat);
     setEditingParameters(normalizeParametersForEditor(strat.parameters));
     setEditingExecutionMode(strat.execution_mode || 'PAPER');
@@ -2766,6 +2777,19 @@ function DashboardContent() {
         </div>
 
                 <div className="lg:col-span-3 flex flex-col gap-3 sm:gap-4 md:gap-6 h-auto lg:h-[calc(100vh-180px)] overflow-visible lg:overflow-hidden lg:resize-y mt-4 lg:mt-0 pt-4 lg:pt-0 border-t lg:border-t-0 dark:border-white/10 border-slate-200 pb-10 lg:pb-2">
+          <StrategyGroupsPanel
+            activeStrategies={activeStrategies}
+            activeAsset={activeAsset}
+            sessionToken={session?.access_token}
+            onRefreshData={fetchData}
+            onShowAsset={(assetId) => {
+              const vk = venueFromAssetId(assetId);
+              if (vk) setScannerVenue(vk);
+              setScannerAssetId(assetId);
+              handleAddAsset(assetId); // pins into top asset bar AND sets activeAsset
+            }}
+          />
+
           <div id="strategy-matrix" className="dark:bg-slate-900/50 bg-white/90 border dark:border-white/10 border-slate-200 rounded-2xl sm:rounded-[2.5rem] p-4 sm:p-6 shadow-2xl flex-grow-0 flex-shrink-0 min-h-[120px] sm:min-h-[140px]">
             {/* 🛠️ UNFIXED: removed `flex-shrink-0` so on mobile the active-matrix
                 card can properly resize + its content stays visible when the full

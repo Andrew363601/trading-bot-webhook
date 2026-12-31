@@ -1636,9 +1636,10 @@ export async function startSniper(tenantId) {
                 if (state.strategyRouterEnabled && params.router_managed === true) {
                     try {
                         const labelerVersion = params.router_labeler || 'struct_v1';
-                        const candDefs = (Array.isArray(params.router_candidates) && params.router_candidates.length > 0)
-                            ? params.router_candidates
+                        const rawCands = (Array.isArray(params.router_candidates) && params.router_candidates.length > 0)
+                            ? params.router_candidates.filter(c => c.enabled !== false) // AM88: UI standby toggle (enabled:false = benched, keeps seed)
                             : [{ strategy: config.strategy, parameters: params, seed: params.router_seed ? { regimes: params.router_seed.regimes || params.router_seed } : null }];
+                        const candDefs = rawCands;
                         const evals = await Promise.all(candDefs.map(async (c) => {
                             const cp = (c.parameters && typeof c.parameters === 'object') ? c.parameters : params;
                             try { return await evaluateStrategy(c.strategy, { macro: macroCandles, trigger: triggerCandles }, cp, tenantId); }
