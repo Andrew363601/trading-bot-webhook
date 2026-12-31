@@ -916,10 +916,11 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
             trigger_tf: z.string().describe('Trigger timeframe enum: "ONE_MINUTE", "FIVE_MINUTE", "FIFTEEN_MINUTE", "THIRTY_MINUTE", "ONE_HOUR", "TWO_HOUR", "SIX_HOUR", "ONE_DAY". Required.'),
             start: z.string().optional().describe('Start date (ISO date string or epoch seconds). Defaults to 30 days prior to end.'),
             end: z.string().optional().describe('End date (ISO date string or epoch seconds). Defaults to current time.'),
-            parameters: z.string().optional().describe('Optional runtime parameter overrides, JSON-ENCODED as a string — e.g. "{\\"sl_percent\\":0.02,\\"tp_percent\\":0.05}". EXIT GEOMETRY IS PARAMETER-GOVERNED — only these keys change simulated exits: tp_percent, sl_percent (DECIMALS: 0.03 = 3%), tripwire_percent, trail_step_percent, trail_activation_percent (defaults 0 = inactive), veto_cooldown_minutes (minutes). Strategy-returned tpPrice/slPrice are NOT consumed by the engine, and ATR-bracket keys (tp_atr_mult, sl_atr_mult, min_tp_percent, min_sl_percent) are INERT dead levers — never tune them expecting exit changes.')
+            parameters: z.string().optional().describe('Optional runtime parameter overrides, JSON-ENCODED as a string — e.g. "{\\"sl_percent\\":0.02,\\"tp_percent\\":0.05}". EXIT GEOMETRY IS PARAMETER-GOVERNED — only these keys change simulated exits: tp_percent, sl_percent (DECIMALS: 0.03 = 3%), tripwire_percent, trail_step_percent, trail_activation_percent (defaults 0 = inactive), veto_cooldown_minutes (minutes). Strategy-returned tpPrice/slPrice are NOT consumed by the engine, and ATR-bracket keys (tp_atr_mult, sl_atr_mult, min_tp_percent, min_sl_percent) are INERT dead levers — never tune them expecting exit changes.'),
+            regime_labeler: z.enum(['canon', 'proxy', 'struct_v1', 'hybrid_v1']).optional().describe('Backtest-only regime labeler (live trading canon is never changed). Omit = legacy default (canon_bt_v1 when flow rows exist, else proxy_v2_fallback). "struct_v1" = pure exchange-candle TREND_UP / TREND_DOWN / CHOP (works on all venues & tiers). "hybrid_v1" = struct_v1 base plus real taker-flow absorption ACCUMULATION / DISTRIBUTION inside CHOP (requires venue_taker_flow rows for the product; errors loudly if flow coverage is insufficient). Keep parameters omitted for engine-default baseline runs (regime_params maps are canon-keyed).')
           }),
           execute: async (toolArgs) => {
-            const { strategy_name, product, macro_tf, trigger_tf, start, end, parameters: args_parameters, asset, symbol } = toolArgs || {};
+            const { strategy_name, product, macro_tf, trigger_tf, start, end, parameters: args_parameters, asset, symbol, regime_labeler } = toolArgs || {};
             if (!tenantId) {
               return { success: false, error: 'Refused: no tenant context found.' };
             }
@@ -999,7 +1000,8 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
                 trigger_tf,
                 start: actualStart,
                 end: actualEnd,
-                parameters: parameters || {}
+                parameters: parameters || {},
+                regime_labeler: regime_labeler || undefined
               });
 
               const trades = result.trades || [];
