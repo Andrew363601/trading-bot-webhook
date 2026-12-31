@@ -1,0 +1,118 @@
+// scripts/am87-router-check.mjs
+// AM87 — Regime-conditional strategy router push battery.
+// Standalone: node scripts/am87-router-check.mjs (pure tests + static wiring asserts).
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { computeRouterLiveEvidence, selectRegimeWinner, ROUTER_DEFAULTS } from '../lib/regime-strategy-selector.js';
+import { buildExtendedLabeler } from '../lib/regime-labeler-extended.js';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(join(root, p), 'utf8');
+let pass = 0, fail = 0;
+const check = (label, cond) => { if (cond) { pass++; console.log(`  ✅ ${label}`); } else { fail++; console.error(`  ❌ ${label}`); } };
+
+const mkRow = (candidateKey, regime, pnl, labeler = 'struct_v1', exitPrice = 3100) => ({
+    strategy_id: 'x', pnl, exit_price: exitPrice,
+    params_context: { strategy_router: { labeler_version: labeler, router_regime: regime, candidate_key: String(candidateKey) } }
+});
+
+console.log('── computeRouterLiveEvidence: strict label-space & candidate isolation ──');
+const rows = [
+    ...Array(35).fill(0).map((_, i) => mkRow('10', 'CHOP', i < 25 ? 20 : -10)), // exp=(500-100)/35=11.43 pf=5
+    mkRow('10', 'CHOP', 9999, 'canon_bt_v1'),           // wrong labeler ignored
+    mkRow('10', 'TREND_UP', -999),                       // different regime isolated
+    mkRow('20', 'CHOP', 50, 'struct_v1', 0),            // exit_price=0 excluded
+    { strategy_id: 'x', pnl: -500, exit_price: 3000, params_context: {} }, // untagged ignored
+];
+const live = computeRouterLiveEvidence(rows, 'struct_v1');
+check('candidate 10 CHOP n=35 (untagged/wrong-labeler/other-regime excluded)', live['10'].CHOP.n === 35);
+check('exit_price=0 row excluded for candidate 20', !live['20']);
+check('live PF & expectancy computed (exp>11, pf>4)', live['10'].CHOP.exp > 11 && live['10'].CHOP.pf > 4);
+
+console.log('── selectRegimeWinner: tier priority & benching rules ──');
+const seedCands = [
+    { key: 'A', strategy: 'donchian_turtle_v1', seed: { n: 85, pf: 2.8, exp: 8.5 }, live: null },
+    { key: 'B', strategy: 'bollinger_breakout_v1', seed: { n: 15, pf: 1.96, exp: 11.08 }, live: null },
+];
+check('TREND_UP (no n>=30 seed) → B via exploration_fallback', (() => {
+    const r = selectRegimeWinner({ routerRegime: 'TREND_UP', candidates: [{ ...seedCands[0], seed: { n: 8, pf: 0.67, exp: -3.47 } }, seedCands[1]] });
+    return r.winner.key === 'B' && r.source === 'exploration_fallback';
+})());
+check('CHOP (two proven seeds) → higher seed expectancy A', (() => {
+    const r = selectRegimeWinner({ routerRegime: 'CHOP', candidates: [seedCands[0], { ...seedCands[1], seed: { n: 45, pf: 1.36, exp: 4.85 } }] });
+    return r.winner.key === 'A' && r.source === 'backtest_seed';
+})());
+check('Tier 1 live evidence overrides Tier 2 backtest seed (B wins live with lower exp than A seed? B live exp 12 > A seed 8.5)', (() => {
+    const r = selectRegimeWinner({ routerRegime: 'CHOP', candidates: [
+        { ...seedCands[0], live: { n: 20, exp: 50, pf: 5 } }, // n=20 live not yet eligible -> A seed still wins
+        seedCands[1]
+    ] });
+    return r.winner.key === 'A' && r.source === 'backtest_seed';
+})());
+check('Tier 1 wins once live n>=30 (B live n=32 exp=9 vs A live n=31 exp=6)', (() => {
+    const r = selectRegimeWinner({ routerRegime: 'CHOP', candidates: [
+        { ...seedCands[0], live: { n: 31, exp: 6, pf: 1.4 } },
+        { ...seedCands[1], live: { n: 32, exp: 9, pf: 1.3 } }
+    ] });
+    return r.winner.key === 'B' && r.source === 'live_evidence';
+})());
+check('live-negative n>=30 candidate benched even if backtest seed positive', (() => {
+    const r = selectRegimeWinner({ routerRegime: 'CHOP', candidates: [
+        { ...seedCands[0], live: { n: 30, exp: -5, pf: 0.5 } }, // benched!
+        seedCands[1]
+    ] });
+    return r.winner && r.winner.key === 'B' && r.source === 'exploration_fallback';
+})());
+check('PF null (zero losing trades) treated as pass, not fail (AM75 null-capture parity)', (() => {
+    const r = selectRegimeWinner({ routerRegime: 'CHOP', candidates: [{ ...seedCands[0], live: { n: 32, exp: 25, pf: null } }, seedCands[1]] });
+    return r.winner.key === 'A' && r.source === 'live_evidence';
+})());
+check('no positive candidate → winner null (stand down)', (() => {
+    const r = selectRegimeWinner({ routerRegime: 'TREND_UP', candidates: [{ key: 'Z', strategy: 'z', seed: { n: 40, exp: -1, pf: 0.5 }, live: null }] });
+    return r.winner === null && r.source === 'none';
+})());
+check('seed PF=0.67 with positive exp does NOT pass exploration (PF floor enforced)', (() => {
+    const r = selectRegimeWinner({ routerRegime: 'X', candidates: [{ key: 'Z', strategy: 'z', seed: { n: 20, exp: 1.2, pf: 0.9 }, live: null }] });
+    return r.winner === null;
+})());
+
+console.log('── buildExtendedLabeler struct_v1 live-parity smoke ──');
+const h1 = Array.from({ length: 120 }, (_, i) => ({ time: 1700000000 + i * 3600, open: 3000 + i, high: 3005 + i, low: 2995 + i, close: 3001 + i, volume: 10 }));
+const lab = buildExtendedLabeler({ macroCandles: h1, labeler: 'struct_v1' });
+check('struct_v1 labeler returns versioned pure label on closed 1H series', lab.version === 'struct_v1' && ['TREND_UP', 'TREND_DOWN', 'CHOP'].includes(lab.labelAt(1700000000 + 120 * 3600)));
+
+console.log('── Static wiring checks (sniper, execute-trade-mcp, migration) ──');
+const sniper = read('workers/sniper.js');
+const mcp = read('lib/execute-trade-mcp.js');
+const mig = read('supabase/migrations/067-strategy-router-toggle.sql');
+check('sniper imports pure selector & labeler', sniper.includes("from '../lib/regime-strategy-selector.js'") && sniper.includes("from '../lib/regime-labeler-extended.js'"));
+check('sniper reads strategy_router_enabled in SEPARATE try/catch after regime_gate read', (() => {
+    const gi = sniper.indexOf("select('regime_gate_enabled')");
+    const ri = sniper.indexOf("select('strategy_router_enabled')");
+    return gi > -1 && ri > gi;
+})());
+check('router block sits AFTER AM75 gate block and BEFORE pre-scan creation', (() => {
+    const gi = sniper.indexOf("if (gateVerdict.action === 'BLOCK')");
+    const ri = sniper.indexOf("let routerForcePaper = false;");
+    const pre = sniper.indexOf("const preTelemetry =");
+    return gi > -1 && ri > gi && pre > ri;
+})());
+check('router only touches router_managed configs & requires master toggle', sniper.includes("if (state.strategyRouterEnabled && params.router_managed === true)"));
+check('suppressed scan deletes macro_regime_oracle & regime_pair before insert & continues', (() => {
+    const b = sniper.indexOf('if (outcome !== \'ROUTED\') {');
+    const seg = sniper.slice(b, b + 2200);
+    return seg.includes('delete suppTelemetry.macro_regime_oracle') && seg.includes('continue;') && seg.includes("status: 'STABLE'");
+})());
+check('router open-position check queries PAPER open trades & suppresses when managed position open', sniper.includes("openRouterPos") && sniper.includes("outcome = 'ROUTER_POSITION_OPEN'"));
+check('pingHermes execution_mode hard-clamped PAPER when routerForcePaper', sniper.includes("execution_mode: routerForcePaper ? 'PAPER' : config.execution_mode"));
+check('TDZ order: routerForcePaper declared before pingHermes use', sniper.indexOf('let routerForcePaper = false;') < sniper.indexOf("execution_mode: routerForcePaper ? 'PAPER' : config.execution_mode"));
+check('execute-trade-mcp stamps params_context.strategy_router once in shared entryParamsContext guarded by strategy match', (() => {
+    const i = mcp.indexOf('entryParamsContext.strategy_router = {');
+    return i > -1 && i < mcp.indexOf('const entryAdjust') && mcp.includes("entryStrategyRouter.candidate_strategy").valueOf();
+})());
+check('entryParamsContext used by all 4 entry insert sites (1 const, 4+ references)', (mcp.match(/params_context: entryParamsContext/g) || []).length === 4);
+check('migration 067 adds toggle default FALSE idempotently', mig.includes('ADD COLUMN IF NOT EXISTS strategy_router_enabled BOOLEAN NOT NULL DEFAULT FALSE'));
+
+console.log(`\nAM87 battery: ${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

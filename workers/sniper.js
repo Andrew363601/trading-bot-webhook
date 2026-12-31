@@ -40,6 +40,9 @@ import { fetchCandles, resolveGranularity } from '../lib/candles.js';
 import { getKrakenSpotTickers, resolveKrakenSpotProduct, getKrakenSpotOrderBook, summarizeKrakenSpotBook } from '../lib/providers/kraken-spot.js';
 // 🟢 AM75 — Lane×Regime Gate (pure verdict fn; the evidence reads + BLOCK writes live in the sniper).
 import { decideGate, GATE_DEFAULTS, pickGateSample } from '../lib/regime-gate.js';
+// 🟢 AM87 — Regime-conditional strategy router (pure selector + pure labeler).
+import { buildExtendedLabeler } from '../lib/regime-labeler-extended.js';
+import { computeRouterLiveEvidence, selectRegimeWinner, ROUTER_DEFAULTS } from '../lib/regime-strategy-selector.js';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL,
@@ -1149,7 +1152,7 @@ const tenantRAM = new Map(); // tenantId => { configs, lastMathRun, isProcessing
 
 function getTenantState(tenantId) {
     if (!tenantRAM.has(tenantId)) {
-        tenantRAM.set(tenantId, { configs: [], lastMathRun: {}, isProcessingMath: {}, lastEvalBar: {}, activeProductIds: [], trapLocks: new Map(), regimeGateEnabled: false });
+        tenantRAM.set(tenantId, { configs: [], lastMathRun: {}, isProcessingMath: {}, lastEvalBar: {}, activeProductIds: [], trapLocks: new Map(), regimeGateEnabled: false, strategyRouterEnabled: false });
     }
     return tenantRAM.get(tenantId);
 }
@@ -1195,6 +1198,16 @@ export async function startSniper(tenantId) {
                         .single();
                     state.regimeGateEnabled = gateSettings?.regime_gate_enabled === true;
                 } catch (e) { state.regimeGateEnabled = false; }
+                // 🟢 AM87 — router master switch, read SEPARATELY so a pre-migration
+                // missing column can never clobber the AM75 gate flag. Default OFF.
+                try {
+                    const { data: routerSettings } = await supabase
+                        .from('tenant_settings')
+                        .select('strategy_router_enabled')
+                        .eq('tenant_id', tenantId)
+                        .maybeSingle();
+                    state.strategyRouterEnabled = routerSettings?.strategy_router_enabled === true;
+                } catch (e) { state.strategyRouterEnabled = false; }
                 await logAgentActivity(tenantId, "Sniper", "N/A", `Synced ${data.length} active strategies.`, "CONFIG_SYNC");
                 
                 const newProductIds = [...new Set(data.map(c => {
@@ -1770,6 +1783,102 @@ export async function startSniper(tenantId) {
                             }
                         }
 
+                        // 🟢 AM87 — Regime-conditional strategy router (AFTER AM75 gate ALLOW,
+                        // only for configs tagged parameters.router_managed=true). One winner
+                        // per (asset, router_regime) in label space 'struct_v1'; non-winner
+                        // signals are suppressed & logged WITHOUT macro_regime_oracle so the
+                        // downstream telemetry fetch cannot mistake them for a live signal.
+                        // Every router-routed wake is HARD-CLAMPED to PAPER. AM8 risk rails,
+                        // cooldowns and brain veto authority are untouched.
+                        let routerForcePaper = false;
+                        if (state.strategyRouterEnabled && params.router_managed === true) {
+                            const labelerVersion = 'struct_v1';
+                            let routerAudit = null;
+                            try {
+                                const managedSiblings = (state.configs || []).filter(c =>
+                                    String(c.asset || '').toUpperCase() === String(config.asset || '').toUpperCase() &&
+                                    c.parameters?.router_managed === true);
+                                const managedSlugs = new Set(managedSiblings.map(c => String(c.strategy || '').toLowerCase()));
+                                const sinceIso = new Date(Date.now() - GATE_DEFAULTS.rollupDays * 86400000).toISOString();
+                                const [closedRes, openRes, h1Bars] = await Promise.all([
+                                    supabase.from('trade_logs')
+                                        .select('strategy_id,pnl,exit_price,params_context')
+                                        .eq('tenant_id', tenantId).eq('symbol', config.asset)
+                                        .eq('execution_mode', 'PAPER')
+                                        .not('exit_time', 'is', null).not('exit_price', 'is', null).not('pnl', 'is', null)
+                                        .gte('created_at', sinceIso).limit(500),
+                                    supabase.from('trade_logs')
+                                        .select('id,strategy_id')
+                                        .eq('tenant_id', tenantId).eq('symbol', config.asset)
+                                        .eq('execution_mode', 'PAPER').is('exit_price', null).limit(20),
+                                    fetchCandlesFor('ONE_HOUR').catch(() => [])
+                                ]);
+                                const labeler = buildExtendedLabeler({ macroCandles: h1Bars || [], labeler: 'struct_v1' });
+                                const routerRegime = labeler.labelAt(Math.floor(Date.now() / 1000));
+                                const liveMap = computeRouterLiveEvidence(closedRes?.data || [], labelerVersion, ROUTER_DEFAULTS);
+                                const cands = managedSiblings.map(c => ({
+                                    key: String(c.id),
+                                    strategy: c.strategy,
+                                    seed: c.parameters?.router_seed?.regimes?.[routerRegime] || null,
+                                    live: liveMap[String(c.id)]?.[routerRegime] || null
+                                }));
+                                const sel = selectRegimeWinner({ routerRegime, candidates: cands, cfg: ROUTER_DEFAULTS });
+                                const openRouterPos = (openRes?.data || []).find(t =>
+                                    managedSlugs.has(String(t.strategy_id || '').toLowerCase()));
+
+                                const baseRouterInfo = {
+                                    v: 1, labeler_version: labelerVersion, router_regime: routerRegime,
+                                    candidate_key: String(config.id), candidate_strategy: config.strategy,
+                                    selected_key: sel.winner ? String(sel.winner.key) : null,
+                                    selected_strategy: sel.winner ? sel.winner.strategy : null,
+                                    source: sel.source, reason: sel.reason,
+                                    candidates_summary: sel.candidatesSummary,
+                                    gate_canon_regime: canonRegime,
+                                    ts: new Date().toISOString()
+                                };
+
+                                let outcome = null;
+                                if (!sel.winner) outcome = 'ROUTER_STAND_DOWN';
+                                else if (openRouterPos) outcome = 'ROUTER_POSITION_OPEN';
+                                else if (String(sel.winner.key) !== String(config.id)) outcome = 'ROUTER_SUPPRESSED';
+                                else outcome = 'ROUTED';
+
+                                routerAudit = { ...baseRouterInfo, outcome };
+
+                                if (outcome !== 'ROUTED') {
+                                    decision.telemetry.MARKET_STATE = `RESONANT (${normalizedSignal === 'BUY' ? 'LONG' : 'SHORT'})`;
+                                    decision.telemetry.oracle_reasoning = `AM87 router ${outcome}: ${config.strategy} ${normalizedSignal} in ${routerRegime} suppressed (${sel.reason}). No brain wake.`;
+                                    decision.telemetry.status_overlay = outcome;
+                                    const suppTelemetry = { ...decision.telemetry, strategy_router: routerAudit };
+                                    delete suppTelemetry.macro_regime_oracle; // keep out of execute-trade-mcp regime scan lookup
+                                    delete suppTelemetry.regime_pair;
+                                    try {
+                                        await supabase.from('scan_results').insert([{
+                                            tenant_id: tenantId, strategy: config.strategy, asset: config.asset,
+                                            telemetry: suppTelemetry, status: 'STABLE',
+                                            evaluated_bar_time: newestClosedBarOpenTime(triggerTf)
+                                        }]);
+                                    } catch (supErr) { console.warn(`[AM87-ROUTER] suppressed scan insert failed:`, supErr.message); }
+                                    await logAgentActivity(tenantId, "Sniper", config.asset,
+                                        `AM87 router ${outcome}: ${config.strategy} in ${routerRegime} — winner=${sel.winner ? sel.winner.strategy : 'NONE'} (${sel.source}). ${sel.reason}. No brain wake.`,
+                                        "ROUTER_SUPPRESSED");
+                                    continue;
+                                }
+
+                                routerForcePaper = true;
+                                decision.telemetry.strategy_router = routerAudit;
+                                await logAgentActivity(tenantId, "Sniper", config.asset,
+                                    `AM87 router ROUTED: ${config.strategy} ${normalizedSignal} in ${routerRegime} won (${sel.source}) — hard-clamped PAPER. ${sel.reason}.`,
+                                    "ROUTER_DECISION");
+                            } catch (routerErr) {
+                                // Fail-closed for router-managed lanes: never let an unrouted candidate
+                                // bypass a router that failed to compute a label/winner.
+                                console.warn(`[AM87-ROUTER] evaluation fault (suppressing):`, routerErr.message);
+                                try { await logAgentActivity(tenantId, "Sniper", config.asset, `AM87 router fault — suppressed: ${routerErr.message}`, "ROUTER_ERROR"); } catch (_) {}
+                                continue;
+                            }
+                        }
+
                         console.log(`[SNIPER-${tenantId}] Math signal detected for ${config.asset}. Fetching Core Memory & Waking Hermes...`);
                         
                         // 🟢 Pre-create scan_results row so scan_id can be passed to Hermes and agent_tool_calls
@@ -1870,7 +1979,7 @@ export async function startSniper(tenantId) {
                             indicators: microstructure.indicators,
                             macro_tf: macroTf,
                             trigger_tf: triggerTf,
-                            execution_mode: config.execution_mode,
+                            execution_mode: routerForcePaper ? 'PAPER' : config.execution_mode,
                             strategy_id: config.strategy,
                             version: config.version,
                             qty: params.qty || 1,
