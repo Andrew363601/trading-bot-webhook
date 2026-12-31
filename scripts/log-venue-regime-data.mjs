@@ -51,8 +51,17 @@ if (!SB || !SK) throw new Error('Supabase env missing (NEXT_PUBLIC_SUPABASE_URL 
 const SBH = { apikey: SK, Authorization: `Bearer ${SK}`, 'Content-Type': 'application/json' };
 
 fs.mkdirSync(ROOT, { recursive: true });
-let state = { krf_last_slice_end: null, krs_last_6h_bar: null };
-try { if (fs.existsSync(STATE_FILE)) state = { ...state, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) }; } catch { /* keep defaults */ }
+let state = { krf_slice_end_by_sym: {}, krs_last_6h_bar: null };
+try {
+  if (fs.existsSync(STATE_FILE)) {
+    const prev = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    state = { ...state, ...prev };
+    if (prev.krf_last_slice_end && !prev.krf_slice_end_by_sym) {
+      // migrate legacy shared cursor (seed alignment fixed on next write below)
+      state.krf_slice_end_by_sym = {};
+    }
+  }
+} catch { /* keep defaults */ }
 function saveState() {
   const tmp = STATE_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
@@ -93,13 +102,13 @@ async function upsertFlowRows(rows) {
 
 // ── 1. KRF taker flow in closed 15-min slices ──
 async function collectKrf15m(symbol, nativeSym, endSlice, nowSec) {
-  let nextSliceEnd = state.krf_last_slice_end;
+  let nextSliceEnd = state.krf_slice_end_by_sym[symbol];
   if (!nextSliceEnd || nextSliceEnd < KRF_MIN_START + FIFTEEN_M || nextSliceEnd > endSlice) {
     nextSliceEnd = Math.max(KRF_MIN_START + FIFTEEN_M, endSlice - FIFTEEN_M); // first run: last closed 15m slice only (fast seed; subsequent runs fill every 15m forward)
   }
   const maxBatchEnd = Math.min(endSlice, nextSliceEnd + 32 * FIFTEEN_M); // cap 32 slices (8h) per run per symbol
   const out = [];
-  let doneThrough = state.krf_last_slice_end || (nextSliceEnd - FIFTEEN_M);
+  let doneThrough = nextSliceEnd - FIFTEEN_M;
 
   for (let sliceEnd = nextSliceEnd; sliceEnd <= maxBatchEnd; sliceEnd += FIFTEEN_M) {
     const sStart = sliceEnd - FIFTEEN_M;
@@ -138,7 +147,7 @@ async function collectKrf15m(symbol, nativeSym, endSlice, nowSec) {
     doneThrough = sliceEnd;
   }
   if (out.length) await upsertFlowRows(out);
-  state.krf_last_slice_end = doneThrough;
+  state.krf_slice_end_by_sym[symbol] = doneThrough;
   saveState();
   return { slices: out.length, trades: out.reduce((s, r) => s + r.trade_count, 0), through: new Date(doneThrough * 1000).toISOString() };
 }
