@@ -962,7 +962,7 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
                   success: false,
                   error: 'Invalid strategy name "' + cleanName + '". Must match /^[a-z0-9_]{3,64}$/.'
                     + (argsEmpty
-                      ? ' TOOL-ARGS WARNING [marker AM82b-6769ffe]: the arguments object arrived EMPTY in transit — re-emit this tool call with all arguments populated (strategy_name, product, macro_tf, trigger_tf). Do not narrate the values in prose; put them IN the arguments.'
+                      ? ' TOOL-ARGS WARNING [marker AM82d-00b694b]: the arguments object arrived EMPTY in transit — re-emit this tool call with all arguments populated (strategy_name, product, macro_tf, trigger_tf). Do not narrate the values in prose; put them IN the arguments.'
                       : ' Received argument keys: [' + recvKeys + '].')
                 };
               }
@@ -1674,8 +1674,17 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
 
   let currentMessages = [...openAiMessages];
 
-  // PUSH AM49c — was hardcoded at 5, truncating every BYO-key/OpenRouter
-  // tenant regardless of the streamText maxSteps bumps. Now shares CHAT_MAX_STEPS.
+  // AM82d — payload audit: one line per OpenRouter call, visible in Vercel logs.
+  console.log('[CHAT payload]', JSON.stringify({
+    model: activeModel.model,
+    systemChars: (systemPrompt || '').length,
+    msgCount: currentMessages.length,
+    tools: (openAiTools || []).map(t => ({
+      name: t.function.name,
+      paramsBytes: JSON.stringify(t.function.parameters || {}).length,
+      propCount: Object.keys((t.function.parameters || {}).properties || {}).length,
+    })),
+  }));
   for (let step = 0; step < CHAT_MAX_STEPS; step++) {
     const resp = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
