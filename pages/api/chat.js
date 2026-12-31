@@ -915,9 +915,10 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
             trigger_tf: z.string().describe('Trigger timeframe enum: "ONE_MINUTE", "FIVE_MINUTE", "FIFTEEN_MINUTE", "THIRTY_MINUTE", "ONE_HOUR", "TWO_HOUR", "SIX_HOUR", "ONE_DAY". Required.'),
             start: z.string().optional().describe('Start date (ISO date string or epoch seconds). Defaults to 30 days prior to end.'),
             end: z.string().optional().describe('End date (ISO date string or epoch seconds). Defaults to current time.'),
-            parameters: z.record(z.any()).optional().describe('Optional runtime parameter overrides. EXIT GEOMETRY IS PARAMETER-GOVERNED — only these keys change simulated exits: tp_percent, sl_percent (DECIMALS: 0.03 = 3%), tripwire_percent, trail_step_percent, trail_activation_percent (defaults 0 = inactive), veto_cooldown_minutes (minutes). Strategy-returned tpPrice/slPrice are NOT consumed by the engine (executor passes signal+telemetry only), and ATR-bracket keys (tp_atr_mult, sl_atr_mult, min_tp_percent, min_sl_percent) are INERT dead levers — never tune them expecting exit changes.')
+            parameters: z.string().optional().describe('Optional runtime parameter overrides, JSON-ENCODED as a string — e.g. "{\\"sl_percent\\":0.02,\\"tp_percent\\":0.05}". EXIT GEOMETRY IS PARAMETER-GOVERNED — only these keys change simulated exits: tp_percent, sl_percent (DECIMALS: 0.03 = 3%), tripwire_percent, trail_step_percent, trail_activation_percent (defaults 0 = inactive), veto_cooldown_minutes (minutes). Strategy-returned tpPrice/slPrice are NOT consumed by the engine, and ATR-bracket keys (tp_atr_mult, sl_atr_mult, min_tp_percent, min_sl_percent) are INERT dead levers — never tune them expecting exit changes.')
           }),
-          execute: async ({ strategy_name, product, macro_tf, trigger_tf, start, end, parameters: args_parameters, asset, symbol }) => {
+          execute: async (toolArgs) => {
+            const { strategy_name, product, macro_tf, trigger_tf, start, end, parameters: args_parameters, asset, symbol } = toolArgs || {};
             if (!tenantId) {
               return { success: false, error: 'Refused: no tenant context found.' };
             }
@@ -948,11 +949,20 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
                 };
               }
 
-              const cleanName = (strategy_name || '').toString().trim().toLowerCase();
+              // AM82 — empty-args diagnostic: when the model emits an empty tool-call
+              // arguments object, say so EXPLICITLY (with received keys) instead of a
+              // bare regex error, so the model can self-heal by re-emitting in one turn.
+              const argsEmpty = !toolArgs || Object.keys(toolArgs).length === 0;
+              const recvKeys = toolArgs ? Object.keys(toolArgs).join(', ') : '(none)';
+              const rawName = strategy_name || (toolArgs && (toolArgs.strategy || toolArgs.name)) || '';
+              const cleanName = (rawName || '').toString().trim().toLowerCase();
               if (!/^[a-z0-9_]{3,64}$/.test(cleanName)) {
                 return {
                   success: false,
                   error: 'Invalid strategy name "' + cleanName + '". Must match /^[a-z0-9_]{3,64}$/.'
+                    + (argsEmpty
+                      ? ' TOOL-ARGS WARNING: the arguments object arrived EMPTY in transit — re-emit this tool call with all arguments populated (strategy_name, product, macro_tf, trigger_tf). Do not narrate the values in prose; put them IN the arguments.'
+                      : ' Received argument keys: [' + recvKeys + '].')
                 };
               }
 
