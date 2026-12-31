@@ -1684,7 +1684,7 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
         function: {
           name,
           description: def.description,
-          parameters: def.parameters,
+          parameters, // AM82g — THE bug: this used to ship `def.parameters` (the raw zod object), so JSON.stringify serialized zod internals (~196 bytes, no properties) and every model received a schemaless tool → emitted {} args. All conversion work above was being discarded at this line.
         },
       };
     });
