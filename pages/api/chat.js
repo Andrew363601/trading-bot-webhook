@@ -3,7 +3,7 @@ export const maxDuration = 300;
 
 // pages/api/chat.js
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import { streamText, tool, stepCountIs } from 'ai';
+import { streamText, tool, stepCountIs, asSchema } from 'ai';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import fs from 'fs';
@@ -1651,10 +1651,24 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
       // schema and emitted {} — while narrating the real payload in prose.
       // Convert the zod schema to a real JSON schema instead (zod v3-compatible).
       if (parameters && typeof parameters._def !== 'undefined') {
+        let converted = null;
+        // 1st: AI SDK's own converter (asSchema) — canonical for this framework
+        // version, identical to what the streamText branch uses.
         try {
-          parameters = zodToJsonSchema(parameters, { $refStrategy: 'none' });
-        } catch (e) {
-          console.warn(`[CHAT tools] schema conversion failed for ${name}:`, e.message);
+          const j = asSchema(parameters).jsonSchema;
+          if (j && Object.keys(j.properties || {}).length) converted = j;
+        } catch (e) { /* fall through */ }
+        // 2nd: zod-to-json-schema (v3-native)
+        if (!converted) {
+          try {
+            const j = zodToJsonSchema(parameters, { $refStrategy: 'none' });
+            if (j && Object.keys(j.properties || {}).length) converted = j;
+          } catch (e) { /* fall through */ }
+        }
+        if (converted) {
+          parameters = converted;
+        } else {
+          console.warn(`[CHAT tools] schema conversion produced no properties for ${name} — sending empty schema`);
           parameters = { type: 'object', properties: {} };
         }
       }
