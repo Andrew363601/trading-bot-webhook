@@ -1,13 +1,15 @@
 -- Migration 067: AM87 — Regime-conditional strategy router master toggle (one-time).
 -- ADDITIVE / IDEMPOTENT. No destructive operations.
 --
--- AM87 adds a per-regime strategy selector after the AM75 gate ALLOW on configs
--- flagged parameters.router_managed = true:
---   - Only router_managed candidates compete on a given asset; non-managed active
---     configs (operator's existing wld_trend_v1 PAPER lanes) are 100% untouched.
---   - Non-winning candidate signals are suppressed & logged (scan_results row with
---     telemetry.strategy_router and NO macro_regime_oracle so downstream telemetry
---     lookup can never mistake them for the winning lane's signal).
+-- AM87 adds a per-regime strategy selector on ONE ACTIVE host config per asset
+-- (respecting DB constraint uniq_active_strategy_per_asset):
+--   - Host config flagged parameters.router_managed = true holds its candidate
+--     strategies + params + backtest seeds in parameters.router_candidates.
+--   - Each tick it evaluates every candidate on the same closed candles and runs
+--     ONLY the regime winner's signal (others get signal=null on normal STABLE scan
+--     rows carrying telemetry.strategy_router audit — no brain wake). Max 1 open
+--     router PAPER position per asset. Candidate parameter-template config rows
+--     stay is_active=false (allowed at execution only via verified active host).
 --   - Every router-winner wake is HARD-CLAMPED to execution_mode='PAPER'.
 --   - Flip strategy_router_enabled back to false to disarm within one syncConfigs
 --     sweep (<=30s) with zero redeploy — exact kill-switch semantics.

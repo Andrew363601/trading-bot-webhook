@@ -1574,8 +1574,8 @@ export async function startSniper(tenantId) {
                         ? await fetchKrakenFuturesMicrostructure(config.asset, triggerCandles, macroCandles)
                         : await fetchMicrostructure(config.asset, triggerCandles, macroCandles, apiKeyName, apiSecret));
 
-                const { data: openTrades } = await supabase.from('trade_logs').select('*').eq('symbol', config.asset).eq('strategy_id', config.strategy).eq('tenant_id', tenantId).is('exit_price', null).limit(1);
-                const openTrade = openTrades?.[0];
+                const openTradesRes = await supabase.from('trade_logs').select('*').eq('symbol', config.asset).eq('strategy_id', config.strategy).eq('tenant_id', tenantId).is('exit_price', null).limit(1);
+                let openTrade = openTradesRes?.data?.[0];
 
                 // 🟢 TF CANON REGIME (Phase 0.11.1C — Hazard 2+3): compute the regime label
                 // from FIXED timeframes (6H POC, 5M ATR, 6H CVD tide) so it never changes
@@ -1622,6 +1622,61 @@ export async function startSniper(tenantId) {
                 }
 
                 let decision = await evaluateStrategy(config.strategy, { macro: macroCandles, trigger: triggerCandles }, regimeResolved.params, tenantId);
+
+                // 🟢 AM87 (rotation model — respects DB uniq_active_strategy_per_asset):
+                // One ACTIVE host config per asset (router_managed=true). It evaluates
+                // EVERY candidate in parameters.router_candidates on the same closed
+                // candles and lets the selected regime winner's strategy run inside
+                // the single active slot. Non-winner / no-signal outcomes set signal=null
+                // and flow through the normal non-signal STABLE scan row with full audit.
+                let routerWinner = null;       // { key, strategy, parameters, source } when winner signal is allowed to route
+                let routerForcePaper = false;  // hard PAPER clamp for pingHermes
+                let routerCore = null;         // selection + per-candidate evals, finalized after common telemetry merge
+                let routerFault = null;
+                if (state.strategyRouterEnabled && params.router_managed === true) {
+                    try {
+                        const labelerVersion = params.router_labeler || 'struct_v1';
+                        const candDefs = (Array.isArray(params.router_candidates) && params.router_candidates.length > 0)
+                            ? params.router_candidates
+                            : [{ strategy: config.strategy, parameters: params, seed: params.router_seed ? { regimes: params.router_seed.regimes || params.router_seed } : null }];
+                        const evals = await Promise.all(candDefs.map(async (c) => {
+                            const cp = (c.parameters && typeof c.parameters === 'object') ? c.parameters : params;
+                            try { return await evaluateStrategy(c.strategy, { macro: macroCandles, trigger: triggerCandles }, cp, tenantId); }
+                            catch (e) { return { signal: null, telemetry: { eval_error: e.message } }; }
+                        }));
+                        const h1ForRouter = (String(macroTf).toUpperCase() === 'ONE_HOUR') ? macroCandles : await fetchCandlesFor('ONE_HOUR').catch(() => []);
+                        const labeler = buildExtendedLabeler({ macroCandles: h1ForRouter || [], labeler: labelerVersion });
+                        const routerRegime = labeler.labelAt(Math.floor(Date.now() / 1000));
+                        let liveMap = {};
+                        if (evals.some(ev => ev && ev.signal)) {
+                            const sinceIso = new Date(Date.now() - GATE_DEFAULTS.rollupDays * 86400000).toISOString();
+                            const { data: closedRows } = await supabase.from('trade_logs')
+                                .select('strategy_id,pnl,exit_price,params_context')
+                                .eq('tenant_id', tenantId).eq('symbol', config.asset).eq('execution_mode', 'PAPER')
+                                .not('exit_time', 'is', null).not('exit_price', 'is', null).not('pnl', 'is', null)
+                                .gte('created_at', sinceIso).limit(500);
+                            liveMap = computeRouterLiveEvidence(closedRows || [], labelerVersion, ROUTER_DEFAULTS);
+                        }
+                        const cands = candDefs.map((c, i) => {
+                            const key = String(c.strategy); // distinct slugs per asset (enforced by 1-row-per-slug-per-asset)
+                            const seedMap = c.seed?.regimes || c.seed || params.router_seed?.regimes || {};
+                            return { key, strategy: c.strategy, parameters: (c.parameters && typeof c.parameters === 'object') ? c.parameters : params,
+                                seed: seedMap[routerRegime] || null, live: liveMap[key]?.[routerRegime] || null, eval: evals[i] };
+                        });
+                        const sel = selectRegimeWinner({ routerRegime, candidates: cands, cfg: ROUTER_DEFAULTS });
+                        const winnerCand = sel.winner ? cands.find(c => c.key === String(sel.winner.key)) : null;
+                        routerCore = { sel, winnerCand, routerRegime, labelerVersion,
+                            allSignals: Object.fromEntries(cands.map(c => [c.strategy, c.eval?.signal || null])) };
+                        if (sel.winner && winnerCand?.eval?.signal) {
+                            // Adopt the WINNING candidate's decision & clean telemetry; common
+                            // canon/microstructure/exit fields are merged right below at 1626.
+                            decision = { ...winnerCand.eval, telemetry: { ...(winnerCand.eval.telemetry || {}) } };
+                        }
+                    } catch (rErr) {
+                        routerFault = rErr?.message || String(rErr);
+                        console.warn(`[AM87-ROUTER] selection fault:`, routerFault);
+                    }
+                }
 
                 decision.telemetry = { 
                     ...decision.telemetry, 
@@ -1684,6 +1739,87 @@ export async function startSniper(tenantId) {
                         source: (regimeResolved.regime_selected && Object.keys(regimeResolved.overrides_applied || {}).length > 0) ? 'map' : 'base'
                     }
                 };
+
+                // 🟢 AM87 — finalize router outcome AFTER common telemetry merge:
+                // stamp per-bar audit on every router host scan row, apply candidate exit
+                // geometry, block entries when a router position is already open on the
+                // asset (max 1 at a time, matching backtest parity), and fail closed on fault.
+                if (state.strategyRouterEnabled && params.router_managed === true) {
+                    try {
+                        const candSlugs = Array.from(new Set((Array.isArray(params.router_candidates) ? params.router_candidates : []).map(c => String(c.strategy || '').toLowerCase()).filter(Boolean)));
+                        if (!candSlugs.includes(String(config.strategy || '').toLowerCase())) candSlugs.push(String(config.strategy || '').toLowerCase());
+                        const { data: openRouterRows } = await supabase.from('trade_logs')
+                            .select('id,strategy_id,side,entry_price,pnl,tp_price,sl_price,created_at')
+                            .eq('tenant_id', tenantId).eq('symbol', config.asset).eq('execution_mode', 'PAPER')
+                            .is('exit_price', null).limit(10);
+                        const openRouterPos = (openRouterRows || []).find(r => candSlugs.includes(String(r.strategy_id || '').toLowerCase())) || null;
+                        if (openRouterPos) {
+                            openTrade = { ...openRouterPos };
+                            decision.telemetry.open_position = `${openRouterPos.side} @ $${openRouterPos.entry_price}`;
+                            decision.telemetry.open_tp = openRouterPos.tp_price || decision.telemetry.open_tp || 'NONE';
+                        }
+                        let outcome, reasonText;
+                        if (routerFault) {
+                            outcome = 'ROUTER_ERROR'; reasonText = `router selection fault: ${routerFault}`;
+                        } else if (!routerCore || !routerCore.sel.winner) {
+                            outcome = 'ROUTER_STAND_DOWN'; reasonText = routerCore?.sel?.reason || 'no winning candidate';
+                        } else if (!routerCore.winnerCand?.eval?.signal) {
+                            outcome = 'ROUTER_WINNER_HOLD'; reasonText = `regime winner ${routerCore.winnerCand.strategy} has no signal this bar (all signals=${JSON.stringify(routerCore.allSignals)})`;
+                        } else if (openRouterPos) {
+                            outcome = 'ROUTER_POSITION_OPEN'; reasonText = `router position already open (${openRouterPos.strategy_id} @ $${openRouterPos.entry_price}) — no stacking`;
+                        } else {
+                            outcome = 'ROUTED'; reasonText = routerCore.sel.reason;
+                        }
+                        const winnerObj = routerCore?.winnerCand || null;
+                        if (outcome !== 'ROUTED') decision.signal = null;
+                        routerWinner = outcome === 'ROUTED' ? winnerObj : null;
+                        routerForcePaper = outcome === 'ROUTED';
+                        routerAuditFinal(outcome, reasonText, openRouterPos);
+                    } catch (finErr) {
+                        decision.signal = null;
+                        routerWinner = null; routerForcePaper = false;
+                        decision.telemetry.strategy_router = { v: 1, outcome: 'ROUTER_ERROR', labeler_version: params.router_labeler || 'struct_v1', error: finErr.message, host_config_id: String(config.id) };
+                    }
+                }
+
+                function routerAuditFinal(outcome, reasonText, openRouterPos) {
+                    const rc = routerCore;
+                    decision.telemetry.strategy_router = {
+                        v: 1, labeler_version: rc?.labelerVersion || params.router_labeler || 'struct_v1',
+                        router_regime: rc?.routerRegime || null,
+                        outcome, reason: reasonText,
+                        host_config_id: String(config.id),
+                        candidate_key: routerWinner ? String(routerWinner.key) : (rc?.winnerCand ? String(rc.winnerCand.key) : null),
+                        candidate_strategy: routerWinner ? routerWinner.strategy : (rc?.winnerCand?.strategy || null),
+                        selected_strategy: rc?.sel?.winner?.strategy || null,
+                        source: rc?.sel?.source || 'none',
+                        winner_signal: rc?.winnerCand?.eval?.signal || null,
+                        all_candidate_signals: rc?.allSignals || null,
+                        candidates_summary: rc?.sel?.candidatesSummary || null,
+                        gate_canon_regime: canonRegime,
+                        open_router_position: openRouterPos ? openRouterPos.strategy_id : null,
+                        ts: new Date().toISOString()
+                    };
+                    decision.telemetry.oracle_reasoning = (outcome === 'ROUTED')
+                        ? `AM87 router ROUTED ${routerWinner.strategy} in ${rc.routerRegime} (${rc.sel.source}): ${reasonText}`
+                        : `AM87 router ${outcome}: ${reasonText}.`;
+                    if (outcome === 'ROUTED' && routerWinner) {
+                        const wp = routerWinner.parameters || {};
+                        decision.telemetry.regime_exit_geometry = {
+                            regime_selected: decision.telemetry.regime_exit_geometry?.regime_selected || canonRegime,
+                            tp_percent: wp.tp_percent ?? null, sl_percent: wp.sl_percent ?? null,
+                            tripwire_percent: wp.tripwire_percent ?? null,
+                            trail_step_percent: wp.trail_step_percent ?? null,
+                            trail_activation_percent: wp.trail_activation_percent ?? null,
+                            source: 'router_candidate'
+                        };
+                        decision.telemetry.resolved_exit_params = {
+                            tripwire_percent: wp.tripwire_percent ?? null,
+                            trail_step_percent: wp.trail_step_percent ?? null,
+                            trail_activation_percent: wp.trail_activation_percent ?? null
+                        };
+                    }
+                }
 
                 // 🟢 PUSH AM5: live CoinGlass Tier 3 fuel — merge cg_* fields into telemetry.
                 // Non-fatal: on failure Tier 3 stays neutral evidence (no cg_* fields).
@@ -1759,14 +1895,13 @@ export async function startSniper(tenantId) {
                         const normalizedSignal = (decision.signal === 'LONG' || decision.signal === 'BUY') ? 'BUY' : 'SELL';
 
                         // 🟢 AM75 — Lane×Regime Gate: BINARY BLOCK|ALLOW execution-validity
-                        // check (ratified 2026-12-28: NO THROTTLING). Evidence = fresh
-                        // calibration_models row vs the 90d closed-trade rollup; larger n
-                        // wins (tie → model). ALLOW = zero behavior change beyond the
-                        // additive regime_gate telemetry key (no writes, no extra awaits).
+                        // check (ratified 2026-12-28: NO THROTTLING). For AM87 routed winners,
+                        // gate evidence is read for the WINNING strategy slug, not host's.
+                        const gateStrategyId = routerWinner ? routerWinner.strategy : config.strategy;
                         if (state.regimeGateEnabled) {
                             const [modelSample, rollupSample] = await Promise.all([
-                                fetchGateModelSample(tenantId, config.asset, canonRegime, config.strategy, GATE_DEFAULTS.modelFreshDays),
-                                fetchGateRollupSample(tenantId, config.asset, canonRegime, config.strategy, GATE_DEFAULTS.rollupDays)
+                                fetchGateModelSample(tenantId, config.asset, canonRegime, gateStrategyId, GATE_DEFAULTS.modelFreshDays),
+                                fetchGateRollupSample(tenantId, config.asset, canonRegime, gateStrategyId, GATE_DEFAULTS.rollupDays)
                             ]);
                             const gateSample = pickGateSample(modelSample, rollupSample);
                             const gateVerdict = decideGate({ n: gateSample?.n, expectancy: gateSample?.expectancy, capture: gateSample?.capture, sample: gateSample?.source });
@@ -1778,103 +1913,7 @@ export async function startSniper(tenantId) {
                                 capture: gateSample?.capture ?? null
                             };
                             if (gateVerdict.action === 'BLOCK') {
-                                await executeGateBlock({ tenantId, config, params, canonRegime, decision, normalizedSignal, gateSample, gateVerdict, triggerTf });
-                                continue;
-                            }
-                        }
-
-                        // 🟢 AM87 — Regime-conditional strategy router (AFTER AM75 gate ALLOW,
-                        // only for configs tagged parameters.router_managed=true). One winner
-                        // per (asset, router_regime) in label space 'struct_v1'; non-winner
-                        // signals are suppressed & logged WITHOUT macro_regime_oracle so the
-                        // downstream telemetry fetch cannot mistake them for a live signal.
-                        // Every router-routed wake is HARD-CLAMPED to PAPER. AM8 risk rails,
-                        // cooldowns and brain veto authority are untouched.
-                        let routerForcePaper = false;
-                        if (state.strategyRouterEnabled && params.router_managed === true) {
-                            const labelerVersion = 'struct_v1';
-                            let routerAudit = null;
-                            try {
-                                const managedSiblings = (state.configs || []).filter(c =>
-                                    String(c.asset || '').toUpperCase() === String(config.asset || '').toUpperCase() &&
-                                    c.parameters?.router_managed === true);
-                                const managedSlugs = new Set(managedSiblings.map(c => String(c.strategy || '').toLowerCase()));
-                                const sinceIso = new Date(Date.now() - GATE_DEFAULTS.rollupDays * 86400000).toISOString();
-                                const [closedRes, openRes, h1Bars] = await Promise.all([
-                                    supabase.from('trade_logs')
-                                        .select('strategy_id,pnl,exit_price,params_context')
-                                        .eq('tenant_id', tenantId).eq('symbol', config.asset)
-                                        .eq('execution_mode', 'PAPER')
-                                        .not('exit_time', 'is', null).not('exit_price', 'is', null).not('pnl', 'is', null)
-                                        .gte('created_at', sinceIso).limit(500),
-                                    supabase.from('trade_logs')
-                                        .select('id,strategy_id')
-                                        .eq('tenant_id', tenantId).eq('symbol', config.asset)
-                                        .eq('execution_mode', 'PAPER').is('exit_price', null).limit(20),
-                                    fetchCandlesFor('ONE_HOUR').catch(() => [])
-                                ]);
-                                const labeler = buildExtendedLabeler({ macroCandles: h1Bars || [], labeler: 'struct_v1' });
-                                const routerRegime = labeler.labelAt(Math.floor(Date.now() / 1000));
-                                const liveMap = computeRouterLiveEvidence(closedRes?.data || [], labelerVersion, ROUTER_DEFAULTS);
-                                const cands = managedSiblings.map(c => ({
-                                    key: String(c.id),
-                                    strategy: c.strategy,
-                                    seed: c.parameters?.router_seed?.regimes?.[routerRegime] || null,
-                                    live: liveMap[String(c.id)]?.[routerRegime] || null
-                                }));
-                                const sel = selectRegimeWinner({ routerRegime, candidates: cands, cfg: ROUTER_DEFAULTS });
-                                const openRouterPos = (openRes?.data || []).find(t =>
-                                    managedSlugs.has(String(t.strategy_id || '').toLowerCase()));
-
-                                const baseRouterInfo = {
-                                    v: 1, labeler_version: labelerVersion, router_regime: routerRegime,
-                                    candidate_key: String(config.id), candidate_strategy: config.strategy,
-                                    selected_key: sel.winner ? String(sel.winner.key) : null,
-                                    selected_strategy: sel.winner ? sel.winner.strategy : null,
-                                    source: sel.source, reason: sel.reason,
-                                    candidates_summary: sel.candidatesSummary,
-                                    gate_canon_regime: canonRegime,
-                                    ts: new Date().toISOString()
-                                };
-
-                                let outcome = null;
-                                if (!sel.winner) outcome = 'ROUTER_STAND_DOWN';
-                                else if (openRouterPos) outcome = 'ROUTER_POSITION_OPEN';
-                                else if (String(sel.winner.key) !== String(config.id)) outcome = 'ROUTER_SUPPRESSED';
-                                else outcome = 'ROUTED';
-
-                                routerAudit = { ...baseRouterInfo, outcome };
-
-                                if (outcome !== 'ROUTED') {
-                                    decision.telemetry.MARKET_STATE = `RESONANT (${normalizedSignal === 'BUY' ? 'LONG' : 'SHORT'})`;
-                                    decision.telemetry.oracle_reasoning = `AM87 router ${outcome}: ${config.strategy} ${normalizedSignal} in ${routerRegime} suppressed (${sel.reason}). No brain wake.`;
-                                    decision.telemetry.status_overlay = outcome;
-                                    const suppTelemetry = { ...decision.telemetry, strategy_router: routerAudit };
-                                    delete suppTelemetry.macro_regime_oracle; // keep out of execute-trade-mcp regime scan lookup
-                                    delete suppTelemetry.regime_pair;
-                                    try {
-                                        await supabase.from('scan_results').insert([{
-                                            tenant_id: tenantId, strategy: config.strategy, asset: config.asset,
-                                            telemetry: suppTelemetry, status: 'STABLE',
-                                            evaluated_bar_time: newestClosedBarOpenTime(triggerTf)
-                                        }]);
-                                    } catch (supErr) { console.warn(`[AM87-ROUTER] suppressed scan insert failed:`, supErr.message); }
-                                    await logAgentActivity(tenantId, "Sniper", config.asset,
-                                        `AM87 router ${outcome}: ${config.strategy} in ${routerRegime} — winner=${sel.winner ? sel.winner.strategy : 'NONE'} (${sel.source}). ${sel.reason}. No brain wake.`,
-                                        "ROUTER_SUPPRESSED");
-                                    continue;
-                                }
-
-                                routerForcePaper = true;
-                                decision.telemetry.strategy_router = routerAudit;
-                                await logAgentActivity(tenantId, "Sniper", config.asset,
-                                    `AM87 router ROUTED: ${config.strategy} ${normalizedSignal} in ${routerRegime} won (${sel.source}) — hard-clamped PAPER. ${sel.reason}.`,
-                                    "ROUTER_DECISION");
-                            } catch (routerErr) {
-                                // Fail-closed for router-managed lanes: never let an unrouted candidate
-                                // bypass a router that failed to compute a label/winner.
-                                console.warn(`[AM87-ROUTER] evaluation fault (suppressing):`, routerErr.message);
-                                try { await logAgentActivity(tenantId, "Sniper", config.asset, `AM87 router fault — suppressed: ${routerErr.message}`, "ROUTER_ERROR"); } catch (_) {}
+                                await executeGateBlock({ tenantId, config: routerWinner ? { ...config, strategy: gateStrategyId } : config, params, canonRegime, decision, normalizedSignal, gateSample, gateVerdict, triggerTf });
                                 continue;
                             }
                         }
@@ -1972,7 +2011,7 @@ export async function startSniper(tenantId) {
                             asset: config.asset,
                             scan_id: scanId,
                             mode: "ENTRY",
-                            message: `Mathematical Strategy ${config.strategy} just fired a ${normalizedSignal} signal for ${config.asset} at $${currentPrice}.\n\nCORE MEMORY (Past Lessons for this asset):\n${memoryString}${shadowLine}\n\n── TIER 3 (ENERGY) — LIVE COINGLASS FUEL ──\nTier 3 is graded from cg_oi_close / cg_oi_delta_24h / cg_funding_oi_weighted in telemetry — real aggregated OI on the underlying (CoinGlass, current macro-TF window). The sniper has precomputed the quadrant for you: READ cg_quadrant in telemetry (FUNDED_RALLY | SQUEEZE | FUNDED_BREAKDOWN | FLUSH | NO_FUEL) — do NOT re-derive 'delta_oi = 0' from raw series. Direction applies to the SIGNAL'S side. On synthetic CDE venues, venue-native OI/basis is structural noise — never cite it, never veto on it. Tier 3 N/A on CoinGlass failure = neutral evidence, not a veto. AM8 LANE A: this is a STRATEGY SIGNAL — Tier 1 + Tier 3 are CONVICTION CONTEXT ONLY: they adjust your conviction_score and reported size, they can NOT veto. Valid vetoes here are execution/risk-rail vetoes only (spread/slippage, liquidity at level, max-pain pin within 1%, cascade/cluster in path, position conflicts, risk rails).\n\nFRACTAL MOMENTUM MATRIX (Last 5 CVDs):\n${JSON.stringify(momentumMatrix, null, 2)}\n\nLIQUIDITY MAP (Order Book Top 3 Walls):\nBIDS:\n${bidWallsText}\n\nASKS:\n${askWallsText}${activeTrapMessage}\n\nPlease fetch get_market_state, evaluate the X-Ray data against your SKILL.md memory, and use execute_order if you approve.\n\n── ALPHA HARVESTING FRAME ──\nThis is a new signal arriving while no trade is open. Your thesis and outcome will be stored in core memory and scored for future signals. Write your working_thesis for future-self: market context, the specific alpha edge, and your exit conditions.`,
+                            message: `Mathematical Strategy ${routerWinner ? routerWinner.strategy : config.strategy} just fired a ${normalizedSignal} signal for ${config.asset} at $${currentPrice}.\n\nCORE MEMORY (Past Lessons for this asset):\n${memoryString}${shadowLine}\n\n── TIER 3 (ENERGY) — LIVE COINGLASS FUEL ──\nTier 3 is graded from cg_oi_close / cg_oi_delta_24h / cg_funding_oi_weighted in telemetry — real aggregated OI on the underlying (CoinGlass, current macro-TF window). The sniper has precomputed the quadrant for you: READ cg_quadrant in telemetry (FUNDED_RALLY | SQUEEZE | FUNDED_BREAKDOWN | FLUSH | NO_FUEL) — do NOT re-derive 'delta_oi = 0' from raw series. Direction applies to the SIGNAL'S side. On synthetic CDE venues, venue-native OI/basis is structural noise — never cite it, never veto on it. Tier 3 N/A on CoinGlass failure = neutral evidence, not a veto. AM8 LANE A: this is a STRATEGY SIGNAL — Tier 1 + Tier 3 are CONVICTION CONTEXT ONLY: they adjust your conviction_score and reported size, they can NOT veto. Valid vetoes here are execution/risk-rail vetoes only (spread/slippage, liquidity at level, max-pain pin within 1%, cascade/cluster in path, position conflicts, risk rails).\n\nFRACTAL MOMENTUM MATRIX (Last 5 CVDs):\n${JSON.stringify(momentumMatrix, null, 2)}\n\nLIQUIDITY MAP (Order Book Top 3 Walls):\nBIDS:\n${bidWallsText}\n\nASKS:\n${askWallsText}${activeTrapMessage}\n\nPlease fetch get_market_state, evaluate the X-Ray data against your SKILL.md memory, and use execute_order if you approve.\n\n── ALPHA HARVESTING FRAME ──\nThis is a new signal arriving while no trade is open. Your thesis and outcome will be stored in core memory and scored for future signals. Write your working_thesis for future-self: market context, the specific alpha edge, and your exit conditions.`,
                             openTrade: openTrade || null,
                             previous_thesis: config.active_thesis || "No previous thesis recorded.",
                             candles: triggerCandles.slice(-50),
@@ -1980,9 +2019,9 @@ export async function startSniper(tenantId) {
                             macro_tf: macroTf,
                             trigger_tf: triggerTf,
                             execution_mode: routerForcePaper ? 'PAPER' : config.execution_mode,
-                            strategy_id: config.strategy,
+                            strategy_id: routerWinner ? routerWinner.strategy : config.strategy,
                             version: config.version,
-                            qty: params.qty || 1,
+                            qty: (routerWinner?.parameters?.qty ?? params.qty) || 1,
                             memoryIds: memoryIds,
                             // ── NEXUS intelligence payloads (Phase D) ──
                             calibrationPriors: calibrationBlock,

@@ -420,7 +420,8 @@ app.post('/api/wake', async (req, res) => {
                 .eq('tenant_id', tenant_id)
                 .eq('asset', asset)
                 .eq('strategy', strategy_id)
-                .eq('is_active', true)
+                // AM87: prefer active row, else the inactive parameter-template row of a rotated
+                // router candidate (single row per tenant/strategy/asset guaranteed in candidate pool).
                 .order('is_active', { ascending: false })
                 .limit(1);
             const stratConfig = (Array.isArray(stratConfigRows) && stratConfigRows[0]) || null;

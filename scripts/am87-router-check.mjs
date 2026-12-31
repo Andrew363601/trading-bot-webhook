@@ -92,26 +92,33 @@ check('sniper reads strategy_router_enabled in SEPARATE try/catch after regime_g
     const ri = sniper.indexOf("select('strategy_router_enabled')");
     return gi > -1 && ri > gi;
 })());
-check('router block sits AFTER AM75 gate block and BEFORE pre-scan creation', (() => {
-    const gi = sniper.indexOf("if (gateVerdict.action === 'BLOCK')");
+check('router block runs BEFORE pre-scan creation and before AM75 gate', (() => {
     const ri = sniper.indexOf("let routerForcePaper = false;");
+    const gate = sniper.indexOf("const gateStrategyId = routerWinner");
     const pre = sniper.indexOf("const preTelemetry =");
-    return gi > -1 && ri > gi && pre > ri;
+    return ri > -1 && gate > ri && pre > gate;
 })());
 check('router only touches router_managed configs & requires master toggle', sniper.includes("if (state.strategyRouterEnabled && params.router_managed === true)"));
-check('suppressed scan deletes macro_regime_oracle & regime_pair before insert & continues', (() => {
-    const b = sniper.indexOf('if (outcome !== \'ROUTED\') {');
-    const seg = sniper.slice(b, b + 2200);
-    return seg.includes('delete suppTelemetry.macro_regime_oracle') && seg.includes('continue;') && seg.includes("status: 'STABLE'");
-})());
-check('router open-position check queries PAPER open trades & suppresses when managed position open', sniper.includes("openRouterPos") && sniper.includes("outcome = 'ROUTER_POSITION_OPEN'"));
-check('pingHermes execution_mode hard-clamped PAPER when routerForcePaper', sniper.includes("execution_mode: routerForcePaper ? 'PAPER' : config.execution_mode"));
-check('TDZ order: routerForcePaper declared before pingHermes use', sniper.indexOf('let routerForcePaper = false;') < sniper.indexOf("execution_mode: routerForcePaper ? 'PAPER' : config.execution_mode"));
-check('execute-trade-mcp stamps params_context.strategy_router once in shared entryParamsContext guarded by strategy match', (() => {
+check('single-host rotation evaluates params.router_candidates on shared candles', sniper.includes('params.router_candidates') && sniper.includes('evaluateStrategy(c.strategy, { macro: macroCandles, trigger: triggerCandles }'));
+check('rotation adopts winner decision & signal or nulls non-winner outcomes', sniper.includes("if (outcome !== 'ROUTED') decision.signal = null;") && sniper.includes("decision = { ...winnerCand.eval, telemetry: { ...(winnerCand.eval.telemetry || {}) } };"));
+check('normal tail writes host scan row with telemetry.strategy_router (no special VETO/insert)', !sniper.includes("telemetry: suppTelemetry"));
+check('router open-position check blocks stacking with ROUTER_POSITION_OPEN outcome', sniper.includes("outcome = 'ROUTER_POSITION_OPEN'") && sniper.includes('openRouterPos'));
+check('routed winner exit geometry stamped onto regime_exit_geometry', sniper.includes("source: 'router_candidate'") && sniper.includes("decision.telemetry.resolved_exit_params = {"));
+check('AM75 gate reads evidence for winning slug (gateStrategyId)', sniper.includes("const gateStrategyId = routerWinner ? routerWinner.strategy : config.strategy;") && sniper.includes("gateStrategyId, GATE_DEFAULTS.rollupDays"));
+check('pingHermes sends winner strategy_id, message strategy and hard PAPER clamp', sniper.includes("strategy_id: routerWinner ? routerWinner.strategy : config.strategy,") && sniper.includes("execution_mode: routerForcePaper ? 'PAPER' : config.execution_mode"));
+check('TDZ order: routerWinner & routerForcePaper declared before finalizer and pingHermes', sniper.indexOf('let routerWinner = null;') < sniper.indexOf('routerAuditFinal(') && sniper.indexOf('let routerForcePaper = false;') < sniper.indexOf("execution_mode: routerForcePaper ? 'PAPER' : config.execution_mode"));
+check('execute-trade-mcp stamps params_context.strategy_router ONLY for outcome=ROUTED matching strategy', (() => {
     const i = mcp.indexOf('entryParamsContext.strategy_router = {');
-    return i > -1 && i < mcp.indexOf('const entryAdjust') && mcp.includes("entryStrategyRouter.candidate_strategy").valueOf();
+    const seg = mcp.slice(i - 450, i + 600);
+    return i > -1 && seg.includes("entryStrategyRouter.outcome === 'ROUTED'") && seg.includes('host_config_id');
 })());
-check('entryParamsContext used by all 4 entry insert sites (1 const, 4+ references)', (mcp.match(/params_context: entryParamsContext/g) || []).length === 4);
+check('execute-trade-mcp allows inactive candidate template ONLY via verified active router host or open router trade', mcp.includes('routerAllowsInactive') && mcp.includes("srTel?.outcome === 'ROUTED'") && mcp.includes('hostRow?.parameters?.router_managed === true') && mcp.includes('openTrade?.params_context?.strategy_router'));
+check('entryParamsContext used by all 4 entry insert sites (1 const, 4 references)', (mcp.match(/params_context: entryParamsContext/g) || []).length === 4);
+const brain = read('hermes-brain.js');
+check('brain currentParams lookup prefers active row but allows inactive template row', (() => {
+    const i = brain.indexOf('// AM87: prefer active row');
+    return i > -1 && brain.slice(i, i + 320).includes(".order('is_active', { ascending: false })");
+})());
 check('migration 067 adds toggle default FALSE idempotently', mig.includes('ADD COLUMN IF NOT EXISTS strategy_router_enabled BOOLEAN NOT NULL DEFAULT FALSE'));
 
 console.log(`\nAM87 battery: ${pass} passed, ${fail} failed`);
