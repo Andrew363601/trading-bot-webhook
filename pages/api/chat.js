@@ -962,7 +962,7 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
                   success: false,
                   error: 'Invalid strategy name "' + cleanName + '". Must match /^[a-z0-9_]{3,64}$/.'
                     + (argsEmpty
-                      ? ' TOOL-ARGS WARNING: the arguments object arrived EMPTY in transit — re-emit this tool call with all arguments populated (strategy_name, product, macro_tf, trigger_tf). Do not narrate the values in prose; put them IN the arguments.'
+                      ? ' TOOL-ARGS WARNING [marker AM82b-6769ffe]: the arguments object arrived EMPTY in transit — re-emit this tool call with all arguments populated (strategy_name, product, macro_tf, trigger_tf). Do not narrate the values in prose; put them IN the arguments.'
                       : ' Received argument keys: [' + recvKeys + '].')
                 };
               }
