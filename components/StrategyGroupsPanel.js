@@ -37,7 +37,7 @@ export default function StrategyGroupsPanel({
   onRefreshData,
 }) {
   const supabase = useSupabaseClient();
-  const [routerEnabled, setRouterEnabled] = useState(false);
+  const [routerEnabled, setRouterEnabled] = useState(null); // null = still loading from server (never assume OFF)
   const [routerScans, setRouterScans] = useState({}); // asset -> { created_at, strategy_router }
   const [closedPaper, setClosedPaper] = useState([]); // tagged closed router trades
   const [openPaper, setOpenPaper] = useState([]);     // open router trades
@@ -56,43 +56,33 @@ export default function StrategyGroupsPanel({
     [activeStrategies]
   );
 
+  const postApi = async (payload) => {
+    const r = await fetch('/api/router-group-update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` },
+      body: JSON.stringify(payload),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || `Save failed (${r.status})`);
+    return j;
+  };
+
   const fetchExtras = useCallback(async () => {
-    if (!supabase || !activeStrategies) return;
-    const routerAssets = Array.from(new Set(routerHosts.map(h => h.asset)));
-    const tenantId = routerHosts[0]?.tenant_id || activeStrategies[0]?.tenant_id;
-    if (!tenantId) return;
+    const hostAssets = Array.from(new Set(routerHosts.map(h => h.asset)));
+    if (!sessionToken) return;
     try {
-      const jobs = [
-        supabase.from('tenant_settings').select('strategy_router_enabled').eq('tenant_id', tenantId).maybeSingle(),
-        supabase.from('trade_logs').select('symbol,pnl,exit_price,params_context')
-          .eq('tenant_id', tenantId).eq('execution_mode', 'PAPER')
-          .not('exit_time', 'is', null).not('pnl', 'is', null)
-          .order('created_at', { ascending: false }).limit(400),
-        supabase.from('trade_logs').select('symbol,strategy_id,entry_price,side')
-          .eq('tenant_id', tenantId).eq('execution_mode', 'PAPER').is('exit_price', null),
-      ];
-      if (routerAssets.length > 0) {
-        jobs.push(supabase.from('scan_results').select('asset,created_at,telemetry')
-          .in('asset', routerAssets).not('telemetry->>strategy_router', 'is', null)
-          .order('created_at', { ascending: false }).limit(30));
-      }
-      const res = await Promise.all(jobs);
-      if (res[0]?.data) setRouterEnabled(res[0].data.strategy_router_enabled === true);
-      const taggedClosed = (res[1]?.data || []).filter(r => r.params_context?.strategy_router?.outcome === 'ROUTED');
-      setClosedPaper(taggedClosed);
-      setOpenPaper((res[2]?.data || []).filter(r => routerAssets.includes(r.symbol)));
-      const scanMap = {};
-      for (const s of (res[3]?.data || [])) {
-        if (!scanMap[s.asset]) scanMap[s.asset] = { created_at: s.created_at, ...(s.telemetry?.strategy_router || {}) };
-      }
-      setRouterScans(scanMap);
-    } catch (e) { /* non-fatal — keep last known */ }
-  }, [supabase, activeStrategies, routerHosts]);
+      const res = await postApi({ action: 'get_state', host_assets: hostAssets });
+      if (res && typeof res.strategy_router_enabled === 'boolean') setRouterEnabled(res.strategy_router_enabled);
+      setClosedPaper(res.closedPaper || []);
+      setOpenPaper(res.openPaper || []);
+      setRouterScans(res.scans || {});
+    } catch (e) { /* keep last verified server state on transient error */ }
+  }, [sessionToken, routerHosts]);
 
   useEffect(() => {
     setLoading(true);
     fetchExtras().finally(() => setLoading(false));
-    const iv = setInterval(fetchExtras, 30000);
+    const iv = setInterval(fetchExtras, 20000);
     return () => clearInterval(iv);
   }, [fetchExtras]);
 
@@ -113,18 +103,8 @@ export default function StrategyGroupsPanel({
       .sort((a, b) => (b.host ? 1 : 0) - (a.host ? 1 : 0) || a.asset.localeCompare(b.asset));
   }, [activeStrategies]);
 
-  const postApi = async (payload) => {
-    const r = await fetch('/api/router-group-update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` },
-      body: JSON.stringify(payload),
-    });
-    const j = await r.json();
-    if (!r.ok) throw new Error(j.error || `Save failed (${r.status})`);
-    return j;
-  };
-
   const handleRouterToggle = async () => {
+    if (routerEnabled === null) return;
     setSavingToggle(true);
     try {
       const next = !routerEnabled;
@@ -246,17 +226,19 @@ export default function StrategyGroupsPanel({
             Regime Router Master Switch
           </div>
           <p className="text-[9px] dark:text-slate-400 text-slate-600 mt-0.5">
-            {routerEnabled
-              ? 'ON: router groups pick the best strategy for the current market label (all forced PAPER).'
-              : 'OFF: router groups stop rotating and run only their main strategy (still PAPER).'}
+            {routerEnabled === null
+              ? 'Checking live server switch state…'
+              : (routerEnabled
+                ? 'ON: router groups pick the best strategy for the current market label (all forced PAPER).'
+                : 'OFF: router groups stop rotating and run only their main strategy (still PAPER).')}
           </p>
         </div>
         <button
           onClick={handleRouterToggle}
-          disabled={savingToggle}
-          className={`px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all min-w-[64px] ${routerEnabled ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300' : 'bg-slate-800 border-white/10 text-slate-400'}`}
+          disabled={savingToggle || routerEnabled === null}
+          className={`px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all min-w-[76px] ${routerEnabled ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300' : 'bg-slate-800 border-white/10 text-slate-400'}`}
         >
-          {savingToggle ? '...' : (routerEnabled ? 'ON' : 'OFF')}
+          {savingToggle ? '...' : (routerEnabled === null ? '…' : (routerEnabled ? 'Router ON' : 'Router OFF'))}
         </button>
       </div>
 
@@ -291,10 +273,10 @@ export default function StrategyGroupsPanel({
                   </button>
                   <button
                     onClick={() => handleGroupPower(g.host || g.rows[0])}
-                    className={`p-1.5 rounded-lg border ${(g.host || g.rows[0])?.is_active ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400' : 'bg-slate-800 border-white/10 text-slate-500'}`}
-                    title={(g.host || g.rows[0])?.is_active ? 'Pause group' : 'Activate group'}
+                    title={(g.host || g.rows[0])?.is_active ? 'Group is ON — click to pause the whole group' : 'Group is OFF — click to start the group'}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[9px] font-black uppercase tracking-wider flex items-center gap-1 ${(g.host || g.rows[0])?.is_active ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300' : 'bg-slate-800 border-white/15 text-slate-300'}`}
                   >
-                    <Power size={12} />
+                    <Power size={11} /> {(g.host || g.rows[0])?.is_active ? 'Group ON' : 'Group OFF'}
                   </button>
                 </div>
               </div>
@@ -328,7 +310,7 @@ export default function StrategyGroupsPanel({
 
               <div className="mt-2 space-y-1.5">
                 {cands.map((c, idx) => {
-                  const isWinner = g.host && sr?.candidate_strategy === c.strategy && routerEnabled;
+                  const isWinner = g.host && sr?.candidate_strategy === c.strategy && routerEnabled === true;
                   const rowCfg = g.rows.find(r => r.strategy === c.strategy) || g.rows[0];
                   const enabled = g.host ? c.enabled !== false : rowCfg?.is_active !== false;
                   const nLive = (sr?.router_regime ? closedPaper.filter(t => {
@@ -343,7 +325,7 @@ export default function StrategyGroupsPanel({
                           <span className="text-[10px] font-black dark:text-white text-slate-900 truncate">{prettyStrategy(c.strategy)}</span>
                         </div>
                         <div className="text-[8px] dark:text-slate-400 text-slate-500 ml-3">
-                          {!enabled ? 'On standby (benched)' : (g.host ? (isWinner ? (routerEnabled ? 'In charge now' : 'In charge (router OFF)') : 'Standby in group') : (rowCfg?.is_active ? 'Active on its own' : 'Paused'))}
+                          {!enabled ? 'Benched by you (off inside group)' : (g.host ? (isWinner ? (routerEnabled ? 'In charge now' : 'In charge (router OFF)') : 'On call — trades when its label wins') : (rowCfg?.is_active ? 'Active on its own' : 'Paused'))}
                           {' · TP '}{PCT(c.parameters?.tp_percent)}{' / SL '}{PCT(c.parameters?.sl_percent)}
                         </div>
                         {g.host && sr?.router_regime && (
@@ -359,6 +341,12 @@ export default function StrategyGroupsPanel({
                   );
                 })}
               </div>
+
+              {g.host && (
+                <p className="mt-2 text-[9px] leading-relaxed dark:text-slate-400 text-slate-500">
+                  <strong>One slot per market:</strong> Donchian and Bollinger take turns inside this group — they never run separately. Use the <strong>Group ON / Group OFF</strong> button above to run or stop the whole group. You never need to turn individual ones on from the Active Matrix.
+                </p>
+              )}
 
               {g.host && (
                 <button onClick={() => openGroupEditor(g.host)} className="mt-2.5 w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 text-[10px] font-black uppercase tracking-wider transition-colors">

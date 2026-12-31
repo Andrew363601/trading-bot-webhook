@@ -67,6 +67,35 @@ async function handler(req, res) {
   try {
     const { action } = req.body || {};
 
+    if (action === 'get_state') {
+      const hostAssets = Array.isArray(req.body?.host_assets) ? req.body.host_assets.map(String).slice(0, 25) : [];
+      const [tsRes, closedRes, openRes, scansRes] = await Promise.all([
+        supabase.from('tenant_settings').select('strategy_router_enabled').eq('tenant_id', tenantId).maybeSingle(),
+        supabase.from('trade_logs').select('symbol,pnl,exit_price,params_context')
+          .eq('tenant_id', tenantId).eq('execution_mode', 'PAPER')
+          .not('exit_time', 'is', null).not('pnl', 'is', null)
+          .order('created_at', { ascending: false }).limit(400),
+        supabase.from('trade_logs').select('symbol,strategy_id,entry_price,side')
+          .eq('tenant_id', tenantId).eq('execution_mode', 'PAPER').is('exit_price', null),
+        hostAssets.length > 0
+          ? supabase.from('scan_results').select('asset,created_at,telemetry')
+              .in('asset', hostAssets).order('created_at', { ascending: false }).limit(60)
+          : Promise.resolve({ data: [] }),
+      ]);
+      const scans = {};
+      for (const s of (scansRes.data || [])) {
+        const sr = s.telemetry?.strategy_router;
+        if (sr && !scans[s.asset]) scans[s.asset] = { created_at: s.created_at, ...sr };
+      }
+      return res.status(200).json({
+        ok: true,
+        strategy_router_enabled: tsRes.data?.strategy_router_enabled === true,
+        scans,
+        closedPaper: (closedRes.data || []).filter(r => r.params_context?.strategy_router?.outcome === 'ROUTED'),
+        openPaper: (openRes.data || []).filter(r => hostAssets.includes(r.symbol)),
+      });
+    }
+
     if (action === 'set_router_enabled') {
       const enabled = req.body.enabled === true;
       const { error } = await supabase.from('tenant_settings')

@@ -1199,7 +1199,16 @@ function DashboardContent() {
   // FIX: Filter strategies by normalized asset symbol for consistency
   const currentAssetStrategies = useMemo(() => {
     const normalizedActiveAsset = normalizeAssetSymbol(activeAsset);
-    return activeStrategies.filter(s => normalizeAssetSymbol(s.asset) === normalizedActiveAsset);
+    // AM88 — on a router-managed asset, its inactive parameter-template rows (e.g.
+    // config 226 Bollinger) are NOT standalone strategies and must never show up
+    // as "OFF" cards that users try to turn on (which rightly 409s).
+    const hasRouterHost = activeStrategies.some(s =>
+      s.parameters?.router_managed === true && normalizeAssetSymbol(s.asset) === normalizedActiveAsset
+    );
+    return activeStrategies.filter(s =>
+      normalizeAssetSymbol(s.asset) === normalizedActiveAsset &&
+      !(hasRouterHost && !s.is_active)
+    );
   }, [activeStrategies, activeAsset, normalizeAssetSymbol]);
 
   // 🟢 AM70 — fetch the ACTIVE asset's venue-native facts (ordermin / initial_margin /
@@ -2856,6 +2865,11 @@ function DashboardContent() {
                                   ⏸ Billing paused
                                 </span>
                               )}
+                              {strat.parameters?.router_managed && (
+                                <span className="text-[8px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 px-1.5 py-0.5 rounded font-black uppercase tracking-wider">
+                                  ROUTER GROUP
+                                </span>
+                              )}
                             </div>
                           </div>
                           
@@ -2870,10 +2884,10 @@ function DashboardContent() {
                             
                             <button 
                                 onClick={(e) => { e.stopPropagation(); handleToggleStrategy(strat.id, strat.is_active); }}
-                                className={`p-2 rounded-xl border transition-colors ${strat.is_active ? 'bg-emerald-500/20 border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/30' : 'bg-slate-800 border-white/5 text-slate-500 hover:bg-slate-700'}`}
-                                title={strat.is_active ? "Pause Strategy" : "Activate Strategy"}
+                                className={`px-2 py-2 rounded-xl border transition-colors flex items-center gap-1 text-[9px] font-black ${strat.is_active ? 'bg-emerald-500/20 border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/30' : 'bg-slate-800 border-white/5 text-slate-300 hover:bg-slate-700'}`}
+                                title={strat.is_active ? (strat.parameters?.router_managed ? 'Router group is ON — click to pause the whole group' : 'Pause Strategy') : (strat.parameters?.router_managed ? 'Router group is OFF — click to start the group' : 'Activate Strategy')}
                             >
-                                <Power size={14} />
+                                <Power size={14} /> <span>{strat.is_active ? 'ON' : 'OFF'}</span>
                             </button>
                           </div>
                       </div>

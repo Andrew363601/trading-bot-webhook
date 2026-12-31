@@ -1888,7 +1888,7 @@ export async function startSniper(tenantId) {
 
                 let scanId = null;
                 if (decision.signal) {
-                    await logAgentActivity(tenantId, "Sniper", config.asset, `Signal detected: ${decision.signal} for ${config.strategy}.`, "SIGNAL_DETECTED");
+                    await logAgentActivity(tenantId, "Sniper", config.asset, `Signal detected: ${decision.signal} for ${routerWinner ? routerWinner.strategy : config.strategy}.`, "SIGNAL_DETECTED");
                     if (isCooldownActive) {
                         decision.statusOverride = `COOLDOWN (${cooldownMins}M)`;
                         decision.telemetry.oracle_reasoning = `System in penalty box. Ignoring ${decision.signal} signal.`;
