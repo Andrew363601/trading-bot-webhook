@@ -2419,9 +2419,9 @@ function DashboardContent() {
         </div>
       )}
 
-      <main className="max-w-[1800px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-3 sm:gap-4 md:gap-6 grow lg:overflow-hidden px-4 sm:px-0">
+      <main className="max-w-[1800px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 lg:items-start gap-3 sm:gap-4 md:gap-6 grow px-4 sm:px-0">
         
-        <div className="lg:col-span-9 flex flex-col gap-3 sm:gap-4 md:gap-6 min-h-0 h-auto lg:h-[calc(100vh-180px)]">
+        <div className="lg:col-span-8 flex flex-col gap-3 sm:gap-4 md:gap-6 min-h-0 h-auto lg:h-[calc(100vh-180px)]">
           
           <div id="chart-panel" className={
               isChartMaximized
@@ -2785,7 +2785,7 @@ function DashboardContent() {
           </div>
         </div>
 
-                <div className="lg:col-span-3 flex flex-col gap-3 sm:gap-4 md:gap-6 h-auto lg:h-[calc(100vh-180px)] overflow-visible lg:overflow-hidden lg:resize-y mt-4 lg:mt-0 pt-4 lg:pt-0 border-t lg:border-t-0 dark:border-white/10 border-slate-200 pb-10 lg:pb-2">
+                <div className="lg:col-span-4 flex flex-col gap-4 sm:gap-5 h-auto overflow-visible mt-4 lg:mt-0 pt-4 lg:pt-0 border-t lg:border-t-0 dark:border-white/10 border-slate-200 pb-10">
           <StrategyGroupsPanel
             activeStrategies={activeStrategies}
             activeAsset={activeAsset}
@@ -2799,7 +2799,7 @@ function DashboardContent() {
             }}
           />
 
-          <div id="strategy-matrix" className="dark:bg-slate-900/50 bg-white/90 border dark:border-white/10 border-slate-200 rounded-2xl sm:rounded-[2.5rem] p-4 sm:p-6 shadow-2xl flex-grow-0 flex-shrink-0 min-h-[120px] sm:min-h-[140px]">
+          <div id="strategy-matrix" className="dark:bg-slate-900/50 bg-white/90 border dark:border-white/10 border-slate-200 rounded-2xl sm:rounded-[2.5rem] p-4 sm:p-6 shadow-2xl flex-shrink-0">
             {/* 🛠️ UNFIXED: removed `flex-shrink-0` so on mobile the active-matrix
                 card can properly resize + its content stays visible when the full
                 column has overflow-hidden. Maintains minimum height to prevent
@@ -3100,7 +3100,7 @@ function DashboardContent() {
             })()}
           </div>
 
-          <div id="session-logs" className="dark:bg-slate-950 bg-white border dark:border-white/10 border-slate-300/50 rounded-2xl sm:rounded-[2.5rem] flex flex-col overflow-hidden shadow-2xl min-h-[300px] max-h-[min(400px, calc(100vh - 200px))]">
+          <div id="session-logs" className="dark:bg-slate-950 bg-white border dark:border-white/10 border-slate-300/50 rounded-2xl sm:rounded-[2.5rem] flex flex-col overflow-hidden shadow-2xl flex-shrink-0 h-[380px]">
             <div className="px-6 py-4 border-b dark:border-white/5 border-slate-300/50 text-[10px] font-black uppercase dark:text-slate-500 text-slate-600 flex items-center justify-between flex-shrink-0">
               <div className="flex items-center gap-2"><TerminalIcon size={14} className="text-indigo-400" /> Session Logs</div>
               <select
@@ -3108,34 +3108,35 @@ function DashboardContent() {
                 onChange={(e) => setSessionLogAgentFilter(e.target.value)}
                 className="dark:bg-slate-800/50 bg-white border dark:border-white/10 border-slate-300 rounded-lg px-2 py-1 text-[9px] font-bold dark:text-slate-300 text-slate-600 outline-none focus:ring-1 focus:ring-indigo-500/50"
               >
-                <option value="ALL">All Agents</option>
+                <option value="ALL">All (no sweep spam)</option>
+                <option value="ROUTER">Router only</option>
                 <option value="Sniper">Sniper</option>
                 <option value="Watchdog">Watchdog</option>
                 <option value="Agent Cortex">Agent Cortex</option>
               </select>
             </div>
-            <div className="p-4 overflow-y-auto custom-scrollbar font-mono text-xs space-y-2 max-h-[250px] sm:max-h-full dark:text-slate-400 text-slate-600">
-                {/* 🟢 Decision-grade feed: exclude asset="N/A" maintenance chatter
-                    (sweeps, config syncs, heartbeats) that floods the 200-row fetch
-                    and pushes real AGENT_DECISION rows out. Critical system events
-                    logged under "N/A" (BILLING_HALT, TRAP_SPRUNG etc.) are kept. */}
+            <div className="p-4 overflow-y-auto custom-scrollbar font-mono text-xs space-y-2 flex-grow dark:text-slate-400 text-slate-600">
                 {(() => {
-                    const DECISION_GRADE_TYPES = ['AGENT_DECISION', 'BILLING_HALT', 'TRAP_SPRUNG', 'TRADE_CLOSE_SKIPPED'];
-                    const decisionGrade = sessionLogs.filter(log =>
-                        (sessionLogAgentFilter === 'ALL' || log.agent_name === sessionLogAgentFilter)
-                        && (log.asset !== 'N/A' || DECISION_GRADE_TYPES.includes(log.log_type))
-                    );
+                    const DECISION_GRADE_TYPES = ['AGENT_DECISION', 'BILLING_HALT', 'TRAP_SPRUNG', 'TRADE_CLOSE_SKIPPED', 'ROUTER'];
+                    const isRouterMode = sessionLogAgentFilter === 'ROUTER';
+                    const decisionGrade = sessionLogs.filter(log => {
+                        if (!isRouterMode && String(log.log_message || '').startsWith('Kraken Spot sweep active')) return false;
+                        if (isRouterMode) return log.log_type === 'ROUTER';
+                        return (sessionLogAgentFilter === 'ALL' || log.agent_name === sessionLogAgentFilter)
+                        && (log.asset !== 'N/A' || DECISION_GRADE_TYPES.includes(log.log_type));
+                    });
                     if (decisionGrade.length === 0) return <div className="text-slate-600 italic">Awaiting agent activity...</div>;
-                    return decisionGrade.filter(log => normalizeAssetSymbol(log.asset) === normalizeAssetSymbol(activeAsset)).map((log, i) => {
-                        const agentColor = 
-                            log.agent_name === 'Sniper' ? 'text-emerald-400' : 
+                    const filtered = isRouterMode ? decisionGrade : decisionGrade.filter(log => normalizeAssetSymbol(log.asset) === normalizeAssetSymbol(activeAsset));
+                    return filtered.map((log, i) => {
+                        const agentColor = log.log_type === 'ROUTER' ? 'text-purple-300' : log.agent_name === 'Sniper' ? 'text-emerald-400' : 
                             log.agent_name === 'Watchdog' ? 'text-rose-400' : 
                             log.agent_name === 'Agent Cortex' ? 'text-indigo-400' : 'text-slate-500';
+                        const label = log.log_type === 'ROUTER' ? 'Router' : log.agent_name;
                         
                         return (
-                            <div key={i} className="flex flex-col border-l-2 border-white/5 pl-3 py-1 hover:bg-white/[0.02] transition-colors">
+                            <div key={i} className={`flex flex-col border-l-2 ${log.log_type === 'ROUTER' ? 'border-purple-500/40 bg-purple-500/5 rounded-r-lg' : 'border-white/5'} pl-3 py-1 hover:bg-white/[0.02] transition-colors`}>
                                 <span className={`text-[8px] font-black uppercase tracking-tighter ${agentColor}`}>
-                                    {new Date(log.timestamp).toLocaleTimeString()} - {log.agent_name}
+                                    {new Date(log.timestamp).toLocaleTimeString()} - {label}{isRouterMode && ` · ${log.asset}`}
                                 </span>
                                 <span className="text-[9px] dark:text-white/70 text-slate-700 whitespace-pre-wrap leading-relaxed">{log.log_message}</span>
                             </div>

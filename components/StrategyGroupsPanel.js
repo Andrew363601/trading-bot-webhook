@@ -76,7 +76,7 @@ export default function StrategyGroupsPanel({
       setClosedPaper(res.closedPaper || []);
       setOpenPaper(res.openPaper || []);
       setRouterScans(res.scans || {});
-    } catch (e) { /* keep last verified server state on transient error */ }
+    } catch (e) { console.warn('[StrategyGroupsPanel] get_state failed:', e.message); }
   }, [sessionToken, routerHosts]);
 
   useEffect(() => {

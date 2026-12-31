@@ -87,6 +87,7 @@ async function handler(req, res) {
         const sr = s.telemetry?.strategy_router;
         if (sr && !scans[s.asset]) scans[s.asset] = { created_at: s.created_at, ...sr };
       }
+      if (tsRes.error) throw new Error(`tenant_settings read failed: ${tsRes.error.message}`);
       return res.status(200).json({
         ok: true,
         strategy_router_enabled: tsRes.data?.strategy_router_enabled === true,

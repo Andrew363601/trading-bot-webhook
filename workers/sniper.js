@@ -1776,6 +1776,13 @@ export async function startSniper(tenantId) {
                         routerWinner = outcome === 'ROUTED' ? winnerObj : null;
                         routerForcePaper = outcome === 'ROUTED';
                         routerAuditFinal(outcome, reasonText, openRouterPos);
+                        // AM88c — visible per-bar router trace in Agent Session Logs (clean Router feed)
+                        try {
+                            const sigText = routerCore?.allSignals ? Object.entries(routerCore.allSignals).map(([k, v]) => `${k.replace(/_v\d+$/, '')}=${v || 'none'}`).join(', ') : '';
+                            await logAgentActivity(tenantId, "Sniper", config.asset,
+                                `Router regime=${routerCore?.routerRegime || '—'} · in charge=${routerWinner ? routerWinner.strategy : (routerCore?.winnerCand?.strategy || 'NONE')} (${routerCore?.sel?.source || 'none'}) → ${outcome}. Candidate signals: ${sigText}`,
+                                "ROUTER").catch(() => {});
+                        } catch (_) {}
                     } catch (finErr) {
                         decision.signal = null;
                         routerWinner = null; routerForcePaper = false;
