@@ -17,6 +17,7 @@ import { runBacktestForTenant } from '../../lib/backtest-service.js';
 // 🟢 PUSH AM54 — shared tool-arg integrity helpers (string-parameters
 // normalization + identifier aliases). Pure, unit-tested.
 import { normalizeParametersArg, resolveStrategyIdentifier } from '../../lib/tool-arg-integrity.js';
+import { zodToJsonSchema } from 'zod-to-json-schema'; // AM82b — real tool schemas for the manual OpenRouter loop
 // 🟢 AM72 — canonical parameters schema: strip legacy/duplicate-truth keys from
 // the blob on every write. execution_mode is NOT a blob key (the column is truth).
 import { sanitizeParameters } from '../../lib/strategy-params.js';
@@ -1644,10 +1645,18 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
   function toOpenAiTools(toolDefs) {
     return Object.entries(toolDefs).map(([name, def]) => {
       let parameters = def.parameters;
-      // If parameters is a zod schema (or has json schema), handle it cleanly
+      // AM82b — ROOT CAUSE of "Invalid strategy name ''" / empty tool args: this
+      // branch used to REPLACE every zod schema with { type:'object', properties:{} },
+      // telling the model the tool takes NO arguments. Models obeyed the (empty)
+      // schema and emitted {} — while narrating the real payload in prose.
+      // Convert the zod schema to a real JSON schema instead (zod v3-compatible).
       if (parameters && typeof parameters._def !== 'undefined') {
-        // Fallback parameter schema wrapper if needed
-        parameters = { type: 'object', properties: {} };
+        try {
+          parameters = zodToJsonSchema(parameters, { $refStrategy: 'none' });
+        } catch (e) {
+          console.warn(`[CHAT tools] schema conversion failed for ${name}:`, e.message);
+          parameters = { type: 'object', properties: {} };
+        }
       }
       return {
         type: 'function',
