@@ -1650,6 +1650,13 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
       // telling the model the tool takes NO arguments. Models obeyed the (empty)
       // schema and emitted {} — while narrating the real payload in prose.
       // Convert the zod schema to a real JSON schema instead (zod v3-compatible).
+      if (name === 'runBacktest') {
+        try {
+          const zPkg = JSON.parse(fs.readFileSync(require.resolve('zod/package.json'), 'utf8'));
+          var __dbg = { zodVer: zPkg.version, typeName: parameters?._def?.typeName, hasStandard: parameters ? ('~standard' in parameters) : null, keys: Object.keys(parameters || {}).slice(0, 8) };
+        } catch (e) { var __dbg = { dbgErr: e.message }; }
+        console.log('[CHAT dbg]', JSON.stringify(__dbg));
+      }
       if (parameters && typeof parameters._def !== 'undefined') {
         let converted = null;
         // 1st: AI SDK's own converter (asSchema) — canonical for this framework
