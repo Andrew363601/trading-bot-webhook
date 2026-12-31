@@ -1687,6 +1687,11 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
         model: activeModel.model,
         messages: currentMessages,
         ...(openAiTools ? { tools: openAiTools, tool_choice: 'auto' } : {}),
+        // AM82c — OpenRouter routes the same model id across upstream providers;
+        // several documented ones mangle or empty tool-call arguments (friendli,
+        // inference-net, makora, morph, primeintellect, reka, relace, wafer —
+        // community-pinned, r/openrouter 2026-12). Route to first-party hosts.
+        provider: { ignore: ['friendli', 'inference-net', 'makora', 'morph', 'primeintellect', 'reka', 'relace', 'wafer'] },
       }),
     });
 
