@@ -1529,7 +1529,8 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
         tools,
         tickerLines,
         studioUrls,
-        emit
+        emit,
+        data?.source === 'discord' || data?.source === 'discord_text'
       );
     } else {
       const google = createGoogleGenerativeAI({
@@ -1626,7 +1627,7 @@ NOTE: This protocol ONLY applies if the user's plan is INSTITUTIONAL. ${billingT
 }
 
 // ── OpenRouter Tool Loop ──
-async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tools, tickerLines = [], studioUrls = [], emit = () => {}) {
+async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tools, tickerLines = [], studioUrls = [], emit = () => {}, isDiscordSource = false) {
   const baseUrl = process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1';
 
   // Convert Vercel AI SDK messages to OpenAI format
@@ -1697,9 +1698,16 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
 
   let currentMessages = [...openAiMessages];
 
+  // Optional Vercel env override for Discord/relay calls only (never mutates global app_config / trade oracle).
+  const modelOverride = (isDiscordSource && process.env.CHAT_DISCORD_MODEL)
+    ? String(process.env.CHAT_DISCORD_MODEL).trim()
+    : '';
+  const orModel = modelOverride || activeModel.model;
+
   // AM82d — payload audit: one line per OpenRouter call, visible in Vercel logs.
   console.log('[CHAT payload]', JSON.stringify({
-    model: activeModel.model,
+    model: orModel,
+    model_overridden: Boolean(modelOverride),
     systemChars: (systemPrompt || '').length,
     msgCount: currentMessages.length,
     tools: (openAiTools || []).map(t => ({
@@ -1709,30 +1717,60 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
     })),
   }));
   for (let step = 0; step < CHAT_MAX_STEPS; step++) {
-    const resp = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${activeModel.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: activeModel.model,
-        messages: currentMessages,
-        ...(openAiTools ? { tools: openAiTools, tool_choice: 'auto' } : {}),
-        // AM82c — OpenRouter routes the same model id across upstream providers;
-        // several documented ones mangle or empty tool-call arguments (friendli,
-        // inference-net, makora, morph, primeintellect, reka, relace, wafer —
-        // community-pinned, r/openrouter 2026-12). Route to first-party hosts.
-        provider: { ignore: ['friendli', 'inference-net', 'makora', 'morph', 'primeintellect', 'reka', 'relace', 'wafer'] },
-      }),
-    });
+    // Per-step hard abort (65s) + at most one retry on timeout/429/5xx/network error so a
+    // stalled upstream provider can never hang the request until Vercel's 300s kill.
+    let resp = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const tCall = Date.now();
+      console.log(`[CHAT OR] step ${step} attempt ${attempt} start (model=${orModel}, msgs=${currentMessages.length})`);
+      try {
+        const r = await fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${activeModel.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: orModel,
+            messages: currentMessages,
+            ...(openAiTools ? { tools: openAiTools, tool_choice: 'auto' } : {}),
+            // AM82c — OpenRouter routes the same model id across upstream providers;
+            // several documented ones mangle or empty tool-call arguments (friendli,
+            // inference-net, makora, morph, primeintellect, reka, relace, wafer —
+            // community-pinned, r/openrouter 2026-12). Route to first-party hosts.
+            provider: { ignore: ['friendli', 'inference-net', 'makora', 'morph', 'primeintellect', 'reka', 'relace', 'wafer'] },
+          }),
+          signal: AbortSignal.timeout(65000),
+        });
 
-    if (!resp.ok) {
-      const errText = await resp.text();
-      throw new Error(`OpenRouter API error ${resp.status}: ${errText}`);
+        if (!r.ok) {
+          const errText = await r.text();
+          if (attempt === 1 && (r.status === 429 || r.status >= 500)) {
+            console.warn(`[CHAT OR] step ${step} status ${r.status} (${Date.now() - tCall}ms) — retrying once in 4s`);
+            await new Promise((resolve) => setTimeout(resolve, 4000));
+            continue;
+          }
+          throw new Error(`OpenRouter API error ${r.status}: ${errText.slice(0, 600)}`);
+        }
+
+        resp = r;
+        console.log(`[CHAT OR] step ${step} llm response headers ok in ${Date.now() - tCall}ms — parsing body`);
+        break;
+      } catch (fetchErr) {
+        const reason = fetchErr?.name === 'TimeoutError' || fetchErr?.name === 'AbortError'
+          ? 'OpenRouter fetch aborted/timed out after 65s'
+          : (fetchErr?.message || String(fetchErr));
+        if (attempt === 1 && !reason.startsWith('OpenRouter API error 4')) {
+          console.warn(`[CHAT OR] step ${step} attempt 1 failed (${reason}) — retrying once in 4s`);
+          await new Promise((resolve) => setTimeout(resolve, 4000));
+          continue;
+        }
+        throw new Error(`OpenRouter step ${step} failed: ${reason}`);
+      }
     }
 
     const data = await resp.json();
+    console.log(`[CHAT OR] step ${step} body parsed, tool_calls=${data.choices?.[0]?.message?.tool_calls?.length || 0}`);
     const choice = data.choices?.[0];
     if (!choice) throw new Error('OpenRouter returned no choices');
 
@@ -1791,7 +1829,9 @@ async function callOpenRouterWithTools(activeModel, systemPrompt, messages, tool
         // PUSH AM57c — emit the ticker at call start + pair by callId.
         emit({ type: 'ticker', line: tickerLine, callId: tc.id || null });
         try {
+          const tTool = Date.now();
           const result = await toolDef.execute(args);
+          console.log(`[CHAT OR] tool ${tc.function.name} finished in ${Date.now() - tTool}ms`);
           // PUSH AM57b — capture runBacktest studio_url for the inline card.
           if (tc.function.name === 'runBacktest' && result?.studio_url) {
             studioUrls.push(result.studio_url);
