@@ -206,14 +206,16 @@ print('=== NEXUS Trainer starting ===')
 # extract_features() falls back: asset→symbol, tf_pair→'ANY/ANY'.
 select_cols = ('id,tenant_id,symbol,strategy_id,regime_at_entry,pnl,side,'
                'entry_price,exit_price,market_snapshot_at_entry,tp_price,sl_price,exit_time,created_at,'
-               'params_context')
+               'macro_tf,trigger_tf,params_context')
 # 🟢 AM32 — pnl IS NOT NULL: the paper-poison cleanup NULLed garbage pnl rows;
 # one unguarded row would re-poison Head 2's dollar labels exactly like it
 # poisoned the paper line. (pnl or 0) below stays as belt-and-braces.
 trades = sb_get('trade_logs', select_cols,
+                # AM93 — qty>100 is deliberate contract sizing on KRF (ETH 16, SOL 430, XRP 35k, ADA 210k).
+                # True corrupt guard is entry_price > 0 (plus PnL winsorization below).
                 filters=('&market_snapshot_at_entry=not.is.null&exit_price=not.is.null&pnl=not.is.null'
                          f'&created_at=gte.{CUTOFF}'
-                         '&qty=lte.99&entry_price=gt.0'),   # synthetic-era guard (qty=100 backfill, e=0 rows)
+                         '&entry_price=gt.0'),
                 order='created_at.desc', limit=2000)
 if TENANT_FILTER:
     trades = [t for t in trades if t.get('tenant_id') == TENANT_FILTER]
@@ -363,6 +365,14 @@ for key, vsamples in veto_buckets.items():
 any_pool = defaultdict(list)
 for (tenant, asset, regime, strategy, tf_pair), samples in buckets.items():
     any_pool[(tenant, asset, regime)].extend(samples)
+# AM93 — TF-scoped widened pools (drop strategy ONLY, keep tf_pair) so getModelPrediction
+# Tier 3a/3b (`strategy='ANY', tf_pair=...`) actually finds a model before per-strategy n>=20 fills.
+any_tf_pool = defaultdict(list)
+global_tf_pool = defaultdict(list)
+for (tenant, asset, regime, strategy, tf_pair), samples in buckets.items():
+    if tf_pair and tf_pair not in ('ANY/ANY', 'ANY'):
+        any_tf_pool[(tenant, asset, regime, tf_pair)].extend(samples)
+        global_tf_pool[(asset, regime, tf_pair)].extend(samples)
 global_pool = defaultdict(list)
 for (tenant, asset, regime, strategy, tf_pair), samples in buckets.items():
     global_pool[(asset, regime)].extend(samples)
@@ -673,22 +683,58 @@ for (asset, regime, strategy, tf_pair), samples in sorted(global_exact_pool.item
         continue
     _emit_model(model_rows, None, asset, regime, strategy, tf_pair, samples, xgb, feature_names)
 
-if model_rows:
-    # calibration_models has no natural unique key across all dims; upsert on
-    # (tenant_id, asset, regime, strategy) via Postgres-side dedupe is not
-    # available, so delete-then-insert per bucket for idempotency.
-    for row in model_rows:
-        filters = []
-        if row['tenant_id']:
-            filters.append(f"tenant_id=eq.{row['tenant_id']}")
-        else:
-            filters.append('tenant_id=is.null')
-        filters.append(f"asset=eq.{urllib.parse.quote(row['asset'])}")
-        filters.append(f"regime=eq.{urllib.parse.quote(row['regime'] or '')}")
-        filters.append(f"strategy=eq.{urllib.parse.quote(row['strategy'] or 'ANY')}")
-        _sb_delete('calibration_models', '&'.join(filters))
-    sb_upsert('calibration_models', model_rows, 'id')
-    print(f'Upserted {len(model_rows)} calibration_models rows.')
+# AM93 — emit TF-scoped widened fallback rows (tenant n>=20, global n>=30)
+_tf_scope_added = 0
+for (tenant, asset, regime, tf_pair), samples in sorted(any_tf_pool.items(), key=lambda kv: -len(kv[1])):
+    if tenant is not None and len(samples) >= MIN_TENANT_SAMPLES:
+        before = len(model_rows)
+        _emit_model(model_rows, tenant, asset, regime, 'ANY', tf_pair, samples, xgb, feature_names)
+        _tf_scope_added += (len(model_rows) - before)
+for (asset, regime, tf_pair), samples in sorted(global_tf_pool.items(), key=lambda kv: -len(kv[1])):
+    if len(samples) >= MIN_GLOBAL_SAMPLES:
+        before = len(model_rows)
+        _emit_model(model_rows, None, asset, regime, 'ANY', tf_pair, samples, xgb, feature_names)
+        _tf_scope_added += (len(model_rows) - before)
+print(f'TF-scoped widened fallback models staged: {_tf_scope_added}')
+
+# AM93 — dedupe model_rows by exact 5-tuple (tenant, asset, regime, strategy, model_params.tf_pair)
+# so a strategy bucket and its widened pool can never emit duplicate (key) pairs.
+_seen_keys = set()
+_dedup_rows = []
+for r in model_rows:
+    _k = (r.get('tenant_id'), r.get('asset'), r.get('regime'), r.get('strategy'), (r.get('model_params') or {}).get('tf_pair'))
+    if _k not in _seen_keys:
+        _seen_keys.add(_k)
+        _dedup_rows.append(r)
+model_rows = _dedup_rows
+
+import collections as _collections
+_tf_hist = _collections.Counter((r.get('model_params') or {}).get('tf_pair') for r in model_rows)
+print(f'=== MODEL STAGING SUMMARY: {len(model_rows)} rows ===')
+for _k, _v in sorted(_tf_hist.items()):
+    print(f'  tf_pair={_k}: {_v} rows')
+print('  Strategy!=ANY rows with non-ANY tf_pair:', sum(1 for r in model_rows if r.get('strategy') != 'ANY' and (r.get('model_params') or {}).get('tf_pair') != 'ANY/ANY'))
+
+if os.environ.get('TRAINER_DRY_RUN') == '1':
+    print('TRAINER_DRY_RUN=1 — exiting BEFORE any DB delete/write.')
+    raise SystemExit(0)
+
+if True:
+    # AM93 — full-snapshot rebuild: trainer rebuilds ALL tenant + global buckets from scratch
+    # each run. Deleting only currently-emitted keys left stale Sep/Nov rows and only ever kept
+    # ONE tf_pair row per (tenant, asset, regime, strategy) on the next run's delete pass.
+    # Delete both non-null tenants and NULL globals cleanly, then insert the full fresh snapshot.
+    if TENANT_FILTER:
+        # Safety: never wipe other tenants if trainer was invoked with TENANT_ID scope.
+        _tf_t = urllib.parse.quote(str(TENANT_FILTER))
+        _sb_delete('calibration_models', f'tenant_id=eq.{_tf_t}')
+    else:
+        _sb_delete('calibration_models', 'tenant_id=not.is.null')
+        _sb_delete('calibration_models', 'tenant_id=is.null')
+    # Insert in chunks of 200 to keep POST payload sizes modest
+    for _i in range(0, len(model_rows), 200):
+        sb_upsert('calibration_models', model_rows[_i:_i+200], 'id')
+    print(f'Upserted {len(model_rows)} fresh calibration_models rows (clean snapshot).')
 
 
 # ─────────────────────────────────────────────────────────────
