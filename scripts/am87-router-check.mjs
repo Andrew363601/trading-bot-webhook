@@ -76,6 +76,15 @@ check('shrinkage ranking (same Tier 2): n=60 lane beats n=30 higher-raw-exp lane
     const sc = rs.candidatesSummary?.find(x => x.key === 'SOLID')?.seed_rank_score;
     return rs.winner && rs.winner.key === 'SOLID' && rs.source === 'backtest_seed' && rk0.winner && rk0.winner.key === 'HOT' && Math.abs(sc - 8.4) < 1e-6;
 })());
+check('live evidence deducts transaction_fee (net-of-fee parity; fallback gross when fee absent)', (() => {
+    const rows = [
+        { strategy_id: 'x', pnl: 10, transaction_fee: 25, exit_price: 100, params_context: { strategy_router: { labeler_version: 'struct_v1', router_regime: 'CHOP', candidate_key: 'FEECASE' } } },
+        { strategy_id: 'x', pnl: 10, transaction_fee: 25, exit_price: 100, params_context: { strategy_router: { labeler_version: 'struct_v1', router_regime: 'CHOP', candidate_key: 'FEECASE' } } },
+        { strategy_id: 'x', pnl: 5, exit_price: 100, params_context: { strategy_router: { labeler_version: 'struct_v1', router_regime: 'CHOP', candidate_key: 'NOFEE' } } },
+    ];
+    const ev = computeRouterLiveEvidence(rows, 'struct_v1');
+    return ev.FEECASE && ev.FEECASE.CHOP && Math.abs(ev.FEECASE.CHOP.exp - (-15)) < 1e-6 && ev.NOFEE.CHOP.exp === 5;
+})());
 check('no positive candidate → winner null (stand down)', (() => {
     const r = selectRegimeWinner({ routerRegime: 'TREND_UP', candidates: [{ key: 'Z', strategy: 'z', seed: { n: 40, exp: -1, pf: 0.5 }, live: null }] });
     return r.winner === null && r.source === 'none';

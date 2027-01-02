@@ -1652,7 +1652,7 @@ export async function startSniper(tenantId) {
                         if (evals.some(ev => ev && ev.signal)) {
                             const sinceIso = new Date(Date.now() - GATE_DEFAULTS.rollupDays * 86400000).toISOString();
                             const { data: closedRows } = await supabase.from('trade_logs')
-                                .select('strategy_id,pnl,exit_price,params_context')
+                                .select('strategy_id,pnl,transaction_fee,exit_price,params_context')
                                 .eq('tenant_id', tenantId).eq('symbol', config.asset).eq('execution_mode', 'PAPER')
                                 .not('exit_time', 'is', null).not('exit_price', 'is', null).not('pnl', 'is', null)
                                 .gte('created_at', sinceIso).limit(500);
