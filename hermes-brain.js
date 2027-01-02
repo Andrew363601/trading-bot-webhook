@@ -653,6 +653,18 @@ You retain override authority as risk manager: if live context (cascade, funding
 `;
         }
 
+        // AM92c — dual-regime reconciliation for router-selected wakes (struct_v1 CHOP vs canon TREND/DIST).
+        const rRouter = telemetry?.strategy_router || null;
+        if (rRouter && (rRouter.outcome === 'ROUTED' || rRouter.outcome === 'ROUTER_WINNER_HOLD') && rRouter.router_regime) {
+            const rLabel = rRouter.labeler_version || 'struct_v1';
+            const rStrat = rRouter.selected_strategy || rRouter.candidate_key || strategy_id;
+            instructionText += `--- ROUTER LABEL CONTEXT (dual labels by design, not missing data) ---
+Router candidate ${rStrat} was selected on ${rLabel} regime '${rRouter.router_regime}' (its backtest seeds and live evidence cohort are bucketed by this structural label).
+Macro canon regime for flow/structure context is '${marketState?.result?.regime || marketState?.result?.macro_regime_oracle || regimeSelected || 'unavailable'}'. Both labels are intentionally from different classifiers. Base TP/SL above are the group's standard exits when no regime map is configured — they are the intended governing geometry, not a data fault.
+
+`;
+        }
+
         // ═══════════════ NEXUS INTELLIGENCE BLOCKS (Phase D) ═══════════════
         const currentRegimeCtx = marketState?.result?.regime
             || marketState?.result?.macro_regime_oracle
