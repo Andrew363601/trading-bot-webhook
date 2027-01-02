@@ -1826,10 +1826,13 @@ export async function startSniper(tenantId) {
                             trail_activation_percent: wp.trail_activation_percent ?? null,
                             source: 'router_candidate'
                         };
+                        // AM94 — candidate-level override wins ONLY when present; never clobber host
+                        // tripwire/trail with candidate null (that disabled Watchdog trail on router trades).
+                        const priorExitP = decision.telemetry.resolved_exit_params || {};
                         decision.telemetry.resolved_exit_params = {
-                            tripwire_percent: wp.tripwire_percent ?? null,
-                            trail_step_percent: wp.trail_step_percent ?? null,
-                            trail_activation_percent: wp.trail_activation_percent ?? null
+                            tripwire_percent: wp.tripwire_percent ?? priorExitP.tripwire_percent ?? null,
+                            trail_step_percent: wp.trail_step_percent ?? priorExitP.trail_step_percent ?? null,
+                            trail_activation_percent: wp.trail_activation_percent ?? priorExitP.trail_activation_percent ?? null
                         };
                     }
                 }

@@ -2447,7 +2447,10 @@ const chartUrl = await buildWatchdogChart(asset, currentPrice, liveApiKey, liveA
                         }
 
                         // 🟢 PAPER TRIPWIRE: Fetch config for tripwire/trail params (is_active-first, resolved to one row)
-                        const { data: paperConfigRows } = await supabase.from('strategy_config').select('*').eq('tenant_id', tenantId).ilike('strategy', openTrade.strategy_id).eq('asset', asset).order('is_active', { ascending: false }).limit(1);
+                        // AM94 — router trades carry the CANDIDATE's strategy_id (e.g. donchian on a wld host),
+                        // which previously matched an inactive template row with null tripwire/trail (0 = off).
+                        // Fallback for missing entry-time snapshot must read the ACTIVE group row for this asset.
+                        const { data: paperConfigRows } = await supabase.from('strategy_config').select('*').eq('tenant_id', tenantId).eq('asset', asset).eq('is_active', true).order('id', { ascending: false }).limit(1);
                         const paperConfigData = paperConfigRows?.[0] || null;
                         const paperParams = paperConfigData?.parameters || {};
                         
