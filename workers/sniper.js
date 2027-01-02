@@ -1880,11 +1880,14 @@ export async function startSniper(tenantId) {
                     regime: currentRegimeCanon
                 };
 
+                // AM92a — on routed trades the active lane is the router WINNER, not the host row's slug
+                // (AM75 gate already uses this same identity). Priors/predictions must match traded strategy.
+                const activeStrategySlug = (routerWinner && routerWinner.strategy) ? routerWinner.strategy : config.strategy;
                 try {
-                    calibrationBlock = await getCalibrationPriors(tenantId, config.asset, currentRegimeCanon, config.strategy);
+                    calibrationBlock = await getCalibrationPriors(tenantId, config.asset, currentRegimeCanon, activeStrategySlug);
                 } catch (e) { /* non-fatal */ }
                 try {
-                    modelPrediction = await getModelPrediction(tenantId, config.asset, currentRegimeCanon, config.strategy, `${macroTf}/${triggerTf}`, snapshotForFeatures);
+                    modelPrediction = await getModelPrediction(tenantId, config.asset, currentRegimeCanon, activeStrategySlug, `${macroTf}/${triggerTf}`, snapshotForFeatures);
                 } catch (e) { /* non-fatal */ }
                 try {
                     regimeTransition = await getRegimeTransitions(config.asset, currentRegimeCanon);
