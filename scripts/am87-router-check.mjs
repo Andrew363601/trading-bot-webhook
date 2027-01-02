@@ -68,6 +68,14 @@ check('PF null (zero losing trades) treated as pass, not fail (AM75 null-capture
     const r = selectRegimeWinner({ routerRegime: 'CHOP', candidates: [{ ...seedCands[0], live: { n: 32, exp: 25, pf: null } }, seedCands[1]] });
     return r.winner.key === 'A' && r.source === 'live_evidence';
 })());
+check('shrinkage ranking (same Tier 2): n=60 lane beats n=30 higher-raw-exp lane, and K=0 restores raw', (() => {
+    const hot = { key: 'HOT', strategy: 's_hot', seed: { n: 30, pf: 1.8, exp: 12 }, live: null }; // raw 12, shrunk 12*30/45 = 8.0
+    const solid = { key: 'SOLID', strategy: 's_solid', seed: { n: 60, pf: 1.4, exp: 10.5 }, live: null }; // raw 10.5, shrunk 10.5*60/75 = 8.4
+    const rs = selectRegimeWinner({ routerRegime: 'CHOP', candidates: [hot, solid] });
+    const rk0 = selectRegimeWinner({ routerRegime: 'CHOP', candidates: [hot, solid], cfg: { minN: 30, minPf: 1.0, shrinkageK: 0 } });
+    const sc = rs.candidatesSummary?.find(x => x.key === 'SOLID')?.seed_rank_score;
+    return rs.winner && rs.winner.key === 'SOLID' && rs.source === 'backtest_seed' && rk0.winner && rk0.winner.key === 'HOT' && Math.abs(sc - 8.4) < 1e-6;
+})());
 check('no positive candidate → winner null (stand down)', (() => {
     const r = selectRegimeWinner({ routerRegime: 'TREND_UP', candidates: [{ key: 'Z', strategy: 'z', seed: { n: 40, exp: -1, pf: 0.5 }, live: null }] });
     return r.winner === null && r.source === 'none';
@@ -87,6 +95,7 @@ const sniper = read('workers/sniper.js');
 const mcp = read('lib/execute-trade-mcp.js');
 const mig = read('supabase/migrations/067-strategy-router-toggle.sql');
 check('sniper imports pure selector & labeler', sniper.includes("from '../lib/regime-strategy-selector.js'") && sniper.includes("from '../lib/regime-labeler-extended.js'"));
+check('sniper wires router_shrinkage_k parameter into selector cfg', sniper.includes('params.router_shrinkage_k') && sniper.includes('shrinkageK:'));
 check('sniper reads strategy_router_enabled in SEPARATE try/catch after regime_gate read', (() => {
     const gi = sniper.indexOf("select('regime_gate_enabled')");
     const ri = sniper.indexOf("select('strategy_router_enabled')");

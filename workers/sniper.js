@@ -1664,7 +1664,12 @@ export async function startSniper(tenantId) {
                             return { key, strategy: c.strategy, parameters: (c.parameters && typeof c.parameters === 'object') ? c.parameters : params,
                                 seed: seedMap[routerRegime] || null, live: liveMap[key]?.[routerRegime] || null, eval: evals[i] };
                         });
-                        const sel = selectRegimeWinner({ routerRegime, candidates: cands, cfg: ROUTER_DEFAULTS });
+                        const sel = selectRegimeWinner({ routerRegime, candidates: cands, cfg: {
+                            ...ROUTER_DEFAULTS,
+                            shrinkageK: (params.router_shrinkage_k != null && Number.isFinite(Number(params.router_shrinkage_k)))
+                                ? Math.max(0, Number(params.router_shrinkage_k))
+                                : ROUTER_DEFAULTS.shrinkageK
+                        } });
                         const winnerCand = sel.winner ? cands.find(c => c.key === String(sel.winner.key)) : null;
                         routerCore = { sel, winnerCand, routerRegime, labelerVersion,
                             allSignals: Object.fromEntries(cands.map(c => [c.strategy, c.eval?.signal || null])) };
